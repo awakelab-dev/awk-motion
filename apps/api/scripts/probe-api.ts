@@ -6,6 +6,7 @@
  *   pnpm api:probe elevenlabs [--voice <voice_id>] [--list-voices] [--history delete|zero|keep]
  *   pnpm api:probe openai     [--refs a.jpg b.png …]
  *   pnpm api:probe minimax    [--run <id de generación>]
+ *   pnpm api:probe minimax    --run <id> --clip <n> --seconds 5,10,15   (duraciones del clip, hito 14 · T1)
  *   pnpm api:probe anthropic
  *
  * - No necesita GENERATION_MODE=api: lee las claves del .env y la app puede seguir en modo MCP.
@@ -281,8 +282,93 @@ async function probeOpenAi() {
 
 // ───────────────────────────────────────────────────────────── MiniMax
 
+/**
+ * La animación del prompt guardado (tramos de 0 a 5 s) llevada a otra duración (hito 14 · T1): «(5 seconds)» y cada
+ * «a-bs:» se multiplican por seconds/5. Es lo que hará el pipeline con los clips de duración variable.
+ */
+function scalePrompt(prompt: string, seconds: number): string {
+  const k = seconds / 5;
+  const f = (x: string) => String(Math.round(Number(x) * k * 10) / 10).replace(/^(\d+)$/, '$1.0');
+  return prompt
+    .replace(/\((\d+(?:\.\d+)?) seconds\)/, () => `(${seconds} seconds)`)
+    .replace(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)s:/gm, (_, a: string, b: string) => `${f(a)}-${f(b)}s:`);
+}
+
+/**
+ * Hito 14 · T1: el mismo plano real (K(n-1) → Kn con su prompt) en varias duraciones a la vez, para ver qué entrega
+ * MiniMax (frames, segundos cobrados, SSIM de los bordes) y cómo se ve un morph largo.
+ */
+async function probeMiniMaxDurations(key: string, runId: string, clip: number, seconds: number[]) {
+  const runDir = join(STORAGE, 'runs', runId);
+  const dir = await outDir('minimax-duraciones');
+  const nn = String(clip).padStart(2, '0');
+  const start = keyframe(runDir, clip - 1);
+  const end = keyframe(runDir, clip);
+  const prompts = existsSync(join(runDir, 'prompts')) ? readdirSync(join(runDir, 'prompts')).filter((f) => new RegExp(`^clip${nn}_video(_v\\d+)?\\.md$`).test(f)) : [];
+  const v = (f: string) => Number(f.match(/_v(\d+)/)?.[1] ?? 1);
+  const promptFile = prompts.sort((a, b) => v(b) - v(a))[0];
+  if (!promptFile) throw new Error(`No encuentro el prompt de clip${nn} en ${runDir}/prompts`);
+  const base = readFileSync(join(runDir, 'prompts', promptFile), 'utf8');
+  console.log(`\n▶ MiniMax · ${env.MINIMAX_VIDEO_MODEL} · 2K · ${seconds.join(', ')} s · ${basename(start)} → ${basename(end)} · ${promptFile} de ${runId}`);
+  console.log(`  ${seconds.length} clips a la vez (suelen tardar 5–15 min; no cierres la Terminal). Costo estimado: ${usd(seconds.reduce((a, b) => a + b, 0) * PRICES.minimaxPerSecond2k)}`);
+  const t0 = Date.now();
+  const timer = setInterval(() => console.log(`  … ${Math.round((Date.now() - t0) / 60000)} min`), 60_000);
+  type Row = { sec: number; ms: number; error?: string; taskId?: string; frames?: number; durationSec?: number; size?: string; audio?: boolean; ssimStart?: number; ssimEnd?: number; usage?: unknown; billedSec?: number; costUsd?: number };
+  const results: Row[] = await Promise.all(
+    seconds.map(async (sec): Promise<Row> => {
+      const prompt = scalePrompt(base, sec);
+      await writeFile(join(dir, `clip${nn}_${sec}s_prompt.md`), prompt);
+      const video = new MiniMaxVideo(key, env.MINIMAX_VIDEO_MODEL, env.MINIMAX_BASE_URL, sec, 1);
+      const t1 = Date.now();
+      const [r] = await video.generate([{ key: `${sec}s`, prompt, start: { ref: start, path: start }, end: { ref: end, path: end }, outPath: join(dir, `clip${nn}_${sec}s.mp4`) }]);
+      const ms = Date.now() - t1;
+      if (r.error || !r.path) return { sec, ms, error: r.error ?? 'sin archivo' };
+      const task = r.jobId
+        ? await fetchJson<{ task?: Record<string, unknown> }>(`${env.MINIMAX_BASE_URL}/v2/query/video_generation/${r.jobId}`, { headers: { authorization: `Bearer ${key}` } }).catch(() => undefined)
+        : undefined;
+      const info = await videoInfo(r.path);
+      const usage = (task?.task?.usage ?? undefined) as { output_seconds?: number; total_seconds?: number } | undefined;
+      const billedSec = usage?.output_seconds ?? usage?.total_seconds;
+      return {
+        sec,
+        ms,
+        taskId: r.jobId,
+        frames: info.frames,
+        durationSec: info.durationSec,
+        size: `${info.width}x${info.height}`,
+        audio: !!info.audio,
+        ssimStart: await ssimAgainst(r.path, 0, start),
+        ssimEnd: await ssimAgainst(r.path, 'last', end),
+        usage,
+        billedSec,
+        costUsd: (billedSec ?? sec) * PRICES.minimaxPerSecond2k,
+      };
+    }),
+  );
+  clearInterval(timer);
+  console.log('\n  RESULTADO MiniMax · duraciones');
+  for (const r of results) {
+    if (r.error) {
+      line(`${r.sec} s`, `ERROR tras ${secs(r.ms)}: ${r.error}`);
+      continue;
+    }
+    line(`${r.sec} s`, `${r.frames} f = ${r.durationSec?.toFixed(3)} s · ${r.size} · audio ${r.audio ? 'sí' : 'no'} · ${secs(r.ms)} (clip${nn}_${r.sec}s.mp4)`);
+    line('  SSIM inicio / fin', `${r.ssimStart?.toFixed(3) ?? '—'} / ${r.ssimEnd?.toFixed(3) ?? '—'}`);
+    line('  cobrado', `${r.billedSec ?? '—'} s · ${usd(r.costUsd)} · ${JSON.stringify(r.usage ?? null)}`);
+  }
+  line('Carpeta', dir);
+  await saveReport(dir, { provider: 'minimax', model: env.MINIMAX_VIDEO_MODEL, run: runId, clip, prompt: promptFile, frames: { start: basename(start), end: basename(end) }, results });
+}
+
 async function probeMiniMax() {
   const key = need('MINIMAX_API_KEY');
+  const clipArg = argValue('--clip');
+  const secondsArg = argValue('--seconds');
+  if (clipArg || secondsArg) {
+    const seconds = (secondsArg ?? '5,10,15').split(',').map(Number);
+    if (seconds.some((x) => !Number.isInteger(x) || x < 4 || x > 15)) throw new Error('--seconds: enteros de 4 a 15, separados por comas.');
+    return probeMiniMaxDurations(key, argValue('--run') ?? DEFAULT_RUN, Number(clipArg ?? 1), seconds);
+  }
   const runId = argValue('--run') ?? DEFAULT_RUN;
   const runDir = join(STORAGE, 'runs', runId);
   const dir = await outDir('minimax');
