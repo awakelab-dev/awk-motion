@@ -642,3 +642,80 @@ export async function cutClip(input: string, from: number, frames: number, outpu
     output,
   ]);
 }
+
+/**
+ * Hito 14 (ADR-189): dónde arranca y dónde llega a su fotograma final un clip en bruto. MiniMax suele llegar antes de
+ * tiempo y quedarse quieto, y a veces tarda en arrancar (ADR-187): con el congelado entre transiciones, el montaje
+ * corta en esos dos cuadros y ajusta la velocidad. Se mide en grises a 320×180, contando los cuadros como en el segmento.
+ */
+export interface ClipTiming {
+  /** Cuadros del clip a 24 fps. */
+  frames: number;
+  /** Último cuadro antes de que empiece a moverse (0 si arranca enseguida). */
+  departure: number;
+  /** Primer cuadro igual (dentro del umbral) al último: desde ahí ya no cambia. */
+  arrival: number;
+}
+
+/** Diferencia media (0–255) por debajo de la cual dos cuadros a 320×180 se consideran iguales (llegada). */
+export const TIMING_THRESHOLD = 1.5;
+/**
+ * Para el arranque, más estricto: solo se corta lo que de verdad está quieto (un metraje que ya se mueve dentro de un
+ * marco o un ícono pequeño que entra no se cortan). Medido en los clips reales de T1 (ADR-187): se cortan 0–0,4 s.
+ */
+export const DEPARTURE_THRESHOLD = 0.75;
+const TW = 320;
+const TH = 180;
+
+/** Arranque y llegada a partir de la diferencia de cada cuadro con el primero y con el último (puro, con tests). */
+export function timingFrom(toFirst: number[], toLast: number[], threshold = TIMING_THRESHOLD, departureThreshold = DEPARTURE_THRESHOLD): Omit<ClipTiming, 'frames'> {
+  const n = toLast.length;
+  let arrival = n - 1;
+  while (arrival > 0 && toLast[arrival - 1] < threshold) arrival--;
+  let departure = 0;
+  while (departure + 1 < arrival && toFirst[departure + 1] < departureThreshold) departure++;
+  return { departure, arrival };
+}
+
+export async function clipTiming(input: string): Promise<ClipTiming> {
+  const { stdout } = await ffmpeg(['-i', input, '-vf', `fps=${FPS},scale=${TW}:${TH}:force_original_aspect_ratio=increase,crop=${TW}:${TH},format=gray`, '-f', 'rawvideo', '-']);
+  const size = TW * TH;
+  const n = Math.floor(stdout.length / size);
+  if (!n) throw new Error(`No se pudo leer ${input}.`);
+  const fr = (i: number) => stdout.subarray(i * size, (i + 1) * size);
+  const diff = (a: Buffer, b: Buffer) => {
+    let s = 0;
+    for (let k = 0; k < size; k++) s += Math.abs(a[k] - b[k]);
+    return s / size;
+  };
+  const first = fr(0);
+  const last = fr(n - 1);
+  const toFirst = Array.from({ length: n }, (_, i) => diff(fr(i), first));
+  const toLast = Array.from({ length: n }, (_, i) => diff(fr(i), last));
+  return { frames: n, ...timingFrom(toFirst, toLast) };
+}
+
+/**
+ * Segmento de clip con la velocidad ajustada (hito 14, ADR-189): los cuadros `from`..`from+kept-1` del clip en bruto
+ * (desde que arranca hasta que llega) llevados a exactamente `frames` cuadros, con la calidad del final. Como
+ * `encodeClipSegment`, lleva el sonido (ya ajustado) en AAC para los entregables.
+ */
+export async function encodeRetimedSegment(input: string, from: number, kept: number, frames: number, output: string, soundWav?: string) {
+  const d = (frames / FPS).toFixed(6);
+  const k = (frames / kept).toFixed(6);
+  const audioIn = soundWav ? ['-i', soundWav] : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'];
+  await ffmpeg([
+    '-i',
+    input,
+    ...audioIn,
+    '-filter_complex',
+    `[0:v]${CLIP_VIDEO},trim=start_frame=${from}:end_frame=${from + kept},setpts=N*${k},fps=${FPS},tpad=stop_mode=clone:stop=4,trim=end_frame=${frames},setpts=N/${FPS}/TB,format=yuv420p[v];[1:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:${d}[a]`,
+    '-map',
+    '[v]',
+    '-map',
+    '[a]',
+    ...X264_SEGMENT,
+    ...AAC_SEGMENT,
+    output,
+  ]);
+}

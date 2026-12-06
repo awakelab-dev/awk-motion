@@ -26,9 +26,10 @@ import {
   Users,
   ChevronLeft,
   ChevronRight,
+  Timer,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { TRASH_RETENTION_DAYS, type AuthUser, type DuplicateProjectResponse, type GenerationSummary, type HistoryResponse, type HistoryStatus, type HistoryTotals, type ProjectsResponse, type ProjectSummary, type RunStatus, voiceTrialLabel } from '@wilox/shared';
+import { FREEZE_DEFAULT_SEC, TRASH_RETENTION_DAYS, type AuthUser, type DuplicateProjectResponse, type GenerationSummary, type HistoryResponse, type HistoryStatus, type HistoryTotals, type ProjectsResponse, type ProjectSummary, type RunStatus, voiceTrialLabel } from '@wilox/shared';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -45,6 +46,8 @@ import { ProjectLogoButton } from '@/components/delivery/ProjectDelivery';
 import { ProjectDownloadDialog } from '@/components/downloads/ProjectDownloadDialog';
 import { ProjectRevoiceDialog } from '@/components/projects/ProjectRevoiceDialog';
 import { ProjectVoiceDialog } from '@/components/projects/ProjectVoiceDialog';
+import { ProjectFreezeDialog } from '@/components/projects/ProjectFreezeDialog';
+import { freezeLabel, useFreezeRule } from '@/lib/freeze';
 import { speedText } from '@/components/voice/SpeedPicker';
 import { ProjectShareDialog } from '@/components/projects/ProjectShareDialog';
 import { ProjectAccessDialog, userLabel } from '@/components/projects/ProjectAccessDialog';
@@ -189,6 +192,8 @@ function ProjectHeader({
   const [sharing, setSharing] = useState(false);
   const [revoicing, setRevoicing] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [freezeOpen, setFreezeOpen] = useState(false);
+  const freezeOn = useFreezeRule();
   const [accessOpen, setAccessOpen] = useState(false);
   // Hito 11 (ADR-142): papelera, archivo y compartir son del dueño (compartir, también del admin).
   const isOwner = project.access.role === 'owner';
@@ -326,6 +331,11 @@ function ProjectHeader({
                 Voz {project.voice.model} · {speedText(project.voice.speed)}
               </Badge>
             )}
+            {freezeOn && (
+              <Badge variant="secondary" title="Congelado entre transiciones de los videos nuevos (hito 14): 0 = continuo; más segundos = más barato">
+                Congelado {freezeLabel(project.freezeSec ?? FREEZE_DEFAULT_SEC)}
+              </Badge>
+            )}
             <AccessBadges p={project} />
           </div>
           {!isOwner && (
@@ -367,6 +377,11 @@ function ProjectHeader({
           <Button size="sm" variant="outline" onClick={() => setVoiceOpen(true)} title="Velocidad de la narración (con muestra) y «Cambiar velocidad» de los videos ya hechos">
             <Gauge /> Voz
           </Button>
+          {freezeOn && (
+            <Button size="sm" variant="outline" onClick={() => setFreezeOpen(true)} title="Segundos de congelado entre transiciones de los videos nuevos (0 = continuo)">
+              <Timer /> Congelado
+            </Button>
+          )}
           <Button size="sm" variant="outline" disabled={!project.totals.videos} onClick={() => setRevoicing(true)} title="Volver a locutar varios videos en un solo pedido cada uno, con la misma voz: sin cambios de tono entre párrafos">
             <Mic /> Rehacer locución
           </Button>
@@ -427,6 +442,7 @@ function ProjectHeader({
       {sharing && <ProjectShareDialog project={project} onClose={() => setSharing(false)} />}
       {revoicing && <ProjectRevoiceDialog project={project} onClose={() => setRevoicing(false)} onStarted={askNotifications} />}
       {voiceOpen && <ProjectVoiceDialog project={project} onClose={() => setVoiceOpen(false)} onChanged={onChanged} />}
+      {freezeOpen && <ProjectFreezeDialog project={project} onClose={() => setFreezeOpen(false)} onChanged={onChanged} />}
       {accessOpen && <ProjectAccessDialog project={project} me={me} onClose={() => setAccessOpen(false)} onChanged={() => onChanged(project)} />}
     </div>
   );

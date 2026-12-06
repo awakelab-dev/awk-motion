@@ -1,6 +1,6 @@
 import { CLIP_FRAMES, FPS, type Shot } from '@wilox/shared';
 import type { TimedWord } from '@wilox/prompts';
-import { planShots } from './timeline.js';
+import { planShots, type PlannedClip } from './timeline.js';
 
 /**
  * «Dividir en dos» un clip (hito 10, T3, ADR-130). El clip i va de K(i-1) a Ki y su tramo dura hasta el inicio del
@@ -32,13 +32,25 @@ export interface SplitPoint {
  * completos y queda más cerca de la mitad, prefiriendo el inicio de una frase o tras una coma. Devuelve undefined si
  * el tramo no da para dos clips.
  */
-export function pickSplitPoint(o: { words: TimedWord[]; shots: Shot[]; paragraphs: { startSec: number }[]; totalFrames: number; clip: number; leadFrames?: number }): SplitPoint | undefined {
+export function pickSplitPoint(o: {
+  words: TimedWord[];
+  shots: Shot[];
+  paragraphs: { startSec: number }[];
+  totalFrames: number;
+  clip: number;
+  leadFrames?: number;
+  /** Hito 14 (ADR-189): el plan del video (con congelado) y su clip completo más corto (4 s en vez de 124 f). */
+  plan?: (shots: Shot[]) => PlannedClip[];
+  minClipFrames?: number;
+}): SplitPoint | undefined {
   const { words, shots, paragraphs, totalFrames, clip, leadFrames } = o;
-  const plan = planShots(words, shots, paragraphs, totalFrames, leadFrames);
+  const planOf = o.plan ?? ((sh: Shot[]) => planShots(words, sh, paragraphs, totalFrames, leadFrames));
+  const minClip = o.minClipFrames ?? CLIP_FRAMES;
+  const plan = planOf(shots);
   const cur = plan[clip - 1];
   if (!cur || plan.length !== shots.length) return undefined;
   const slot = cur.slotEndFrame - cur.startFrame;
-  if (slot < SPLIT_MIN_FRAMES) return undefined;
+  if (slot < 2 * minClip) return undefined;
   const mid = cur.startFrame + slot / 2;
   const fromSec = cur.startFrame / FPS;
   const toSec = cur.slotEndFrame / FPS;
@@ -48,14 +60,14 @@ export function pickSplitPoint(o: { words: TimedWord[]; shots: Shot[]; paragraph
     if (word.start < fromSec) continue;
     if (word.start >= toSec) break;
     const trial = [...shots.slice(0, clip - 1), { ...shots[clip - 1] }, { ...shots[clip - 1], anchorWordIndex: w }, ...shots.slice(clip)];
-    const p = planShots(words, trial, paragraphs, totalFrames, leadFrames);
+    const p = planOf(trial);
     if (p.length !== trial.length) continue;
     const a = p[clip - 1];
     const b = p[clip];
     if (a.startFrame !== cur.startFrame || b.slotEndFrame !== cur.slotEndFrame) continue;
     const firstFrames = b.startFrame - a.startFrame;
     const secondFrames = b.slotEndFrame - b.startFrame;
-    if (firstFrames < CLIP_FRAMES || secondFrames < CLIP_FRAMES) continue;
+    if (firstFrames < minClip || secondFrames < minClip) continue;
     const prev = words[w - 1];
     // Mejor no empezar el segundo clip en una palabra de enlace («millones | de personas»).
     const weak = FUNCTION_WORDS.has(word.word.toLowerCase().replace(/[^\p{L}]/gu, '')) && !/[,.;:!?…—–-]$/.test(prev?.word ?? '.');

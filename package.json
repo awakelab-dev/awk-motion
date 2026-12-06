@@ -22,6 +22,7 @@
     "db:import:check": "pnpm --filter @wilox/db build && pnpm --filter @wilox/api import:storage --dry-run",
     "db:import": "pnpm --filter @wilox/db build && pnpm --filter @wilox/api import:storage",
     "api:probe": "pnpm --filter @wilox/api probe",
+    "api:continuo": "pnpm --filter @wilox/api continuo",
     "compare:runs": "pnpm --filter @wilox/db build && pnpm --filter @wilox/api compare",
     "api:limits": "pnpm --filter @wilox/api limits",
     "queue:bench": "pnpm --filter @wilox/db build && pnpm --filter @wilox/api bench",

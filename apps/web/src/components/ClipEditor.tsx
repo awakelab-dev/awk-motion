@@ -11,7 +11,9 @@ import { Modal } from '@/components/ui/modal';
 import { Input, Textarea } from '@/components/ui/textarea';
 import { api, reviewApi } from '@/lib/api';
 import { REVIEWS_CHANGED_EVENT } from '@/lib/clip-open';
-import { confirmSpend, useCostText } from '@/lib/spend';
+import { clipsWork, confirmSpend, slotClipSeconds, useCostText } from '@/lib/spend';
+import { useFreezeRule } from '@/lib/freeze';
+import { FreezeChange } from '@/components/freeze/FreezeChange';
 import { cn } from '@/lib/utils';
 import { CaptionOverlay, useVttCues } from '@/lib/captions';
 
@@ -42,7 +44,9 @@ export function ClipEditor({
   onClose: () => void;
 }) {
   /** Costo de un clip en USD (hito 11: sin créditos). */
-  const clipCost = useCostText({ clips: 1 });
+  const clipCost = useCostText(clipsWork(run, [c.index]));
+  // Congelado de este clip (hito 14, T7, ADR-193).
+  const freezeOn = useFreezeRule();
   const kStart = run.keyframes.find((k) => k.index === c.index - 1);
   const kEnd = run.keyframes.find((k) => k.index === c.index);
   const done = run.status === 'done';
@@ -158,6 +162,12 @@ export function ClipEditor({
 
         <div className="grid min-w-0 content-start gap-4 text-xs">
           <ClipFeedbackPanel run={run} c={c} autoAnalyze={autoAnalyze} editable={live} onUseNote={setNote} />
+          {freezeOn && done && run.mode !== 'mcp' && (
+            <section className="grid gap-2">
+              <div className="font-medium">Congelado</div>
+              <FreezeChange run={run} clip={c} />
+            </section>
+          )}
           <section className="grid gap-2">
             <div className="font-medium">Regenerar el clip</div>
             <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Indicación opcional (p. ej. más movimiento en la foto)" />
@@ -166,7 +176,7 @@ export function ClipEditor({
                   void confirmSpend({
                     title: `Regenerar clip${String(c.index).padStart(2, '0')}`,
                     body: 'Se genera una versión nueva del clip (con tu indicación, si hay) y después se vuelve a renderizar el final.',
-                    work: { clips: 1 },
+                    work: clipsWork(run, [c.index]),
                     action: 'Regenerar clip',
                   }).then((ok) => (ok ? act('regen', () => api.regenerateClip(run.id, c.index, note || undefined), true) : undefined))
                 } disabled={!!busy || c.status === 'generating' || c.status === 'pending'}>
@@ -455,7 +465,7 @@ export function KeyframeProposals({ run }: { run: RunState }) {
     const ok = await confirmSpend({
       title: 'Aplicar las propuestas de fotogramas',
       body: `Se rehacen ${affected.map((c) => `clip${String(c.index).padStart(2, '0')}`).join(', ')} con los fotogramas nuevos y después el render (se conserva el final anterior).`,
-      work: { clips: affected.length },
+      work: clipsWork(run, affected.map((x) => x.index)),
       action: 'Aplicar y rehacer clips',
     });
     if (!ok) return;
@@ -591,7 +601,7 @@ function ClipFeedbackPanel({ run, c, autoAnalyze, editable, onUseNote }: { run: 
         ? {
             title: `Regenerar clip${String(c.index).padStart(2, '0')}`,
             body: `Con la indicación: «${act.instruction}». Después se vuelve a renderizar el final.`,
-            work: { clips: 1 },
+            work: clipsWork(run, [c.index]),
             action: 'Regenerar clip',
           }
         : {
@@ -733,7 +743,17 @@ function ClipSplitSection({ run, c, onDone }: { run: RunState; c: ClipState; onD
       body: extend
         ? `Todo lo que muestra este fotograma se dice antes de «${info.cutWord}» (${info.cutSec?.toFixed(1)} s), así que clip${nn(c.index)} queda igual (${info.firstSec?.toFixed(1)} s). Opus escribe un fotograma nuevo con lo que dice la voz después, y un clip nuevo va del fotograma actual a ese (${info.secondSec?.toFixed(1)} s).${last ? '' : ` El clip siguiente se rehace para partir del fotograma nuevo; los clips y fotogramas siguientes se renumeran.`} Se vuelve a unir el final y el anterior se conserva.`
         : `Opus escribe un fotograma intermedio en «${info.cutWord}» (${info.cutSec?.toFixed(1)} s). clip${nn(c.index)} pasa a ir hasta ese fotograma (${info.firstSec?.toFixed(1)} s) y un clip nuevo va de ahí al fotograma final (${info.secondSec?.toFixed(1)} s); los clips y fotogramas siguientes se renumeran. Se vuelve a unir el final y el anterior se conserva.`,
-      work: { images: 1, clips, llm: 1 },
+      // Hito 14 (ADR-191): con congelado, los segundos de los clips nuevos (aproximados: el corte aún puede moverse).
+      work:
+        run.freezeSec != null && info.firstSec !== undefined && info.secondSec !== undefined
+          ? {
+              images: 1,
+              llm: 1,
+              clipSeconds: extend
+                ? slotClipSeconds(run, info.secondSec) + (last ? 0 : (clipsWork(run, [c.index + 1]).clipSeconds ?? 0))
+                : slotClipSeconds(run, info.firstSec) + slotClipSeconds(run, info.secondSec),
+            }
+          : { images: 1, clips, llm: 1 },
       action: 'Dividir en dos',
     });
     if (!ok) return;

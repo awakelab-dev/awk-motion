@@ -9,3 +9,4 @@ export * from './voice-trial.js';
 export * from './revoice.js';
 export * from './brand.js';
 export * from './voice.js';
+export * from './freeze.js';

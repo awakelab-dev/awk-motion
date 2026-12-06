@@ -1,4 +1,4 @@
-import { CLIP_FRAMES, FPS, LEAD_FRAMES, type Shot } from '@wilox/shared';
+import { animFramesFor, CLIP_ASK_FACTOR, CLIP_FRAMES, CLIP_MAX_SEC, CLIP_MIN_SEC, FPS, LEAD_FRAMES, secondsFor, type Shot } from '@wilox/shared';
 import type { TimedWord } from '@wilox/prompts';
 
 export interface PlanInput {
@@ -21,6 +21,14 @@ export interface PlannedClip {
   startFrame: number;
   /** Donde empieza el siguiente clip (o el final): el congelado rellena hasta aquí. */
   slotEndFrame: number;
+  /**
+   * Regla del congelado (hito 14, ADR-189): frames que ocupa la animación del clip en el video (desde su inicio); el
+   * resto del tramo es el congelado. El montaje lleva el clip a esta duración ajustando su velocidad. En el último clip,
+   * hasta que llega, es una estimación (va a velocidad normal). Sin el campo, la regla de antes (clip de 5 s tal cual).
+   */
+  anim?: number;
+  /** Regla del congelado: segundos que se piden al modelo para este clip (enteros de 4 a 15). */
+  seconds?: number;
 }
 
 export interface Segment {
@@ -84,6 +92,54 @@ export function planTimeline(input: PlanInput): PlannedClip[] {
 }
 
 /**
+ * Regla del congelado (hito 14, ADR-187/189). El clip empieza 1,2 s antes de su primer texto (también si abre un
+ * párrafo): MiniMax arranca suave y el título llegaba tarde. La animación de cada clip dura su tramo menos su
+ * congelado (entre 4 y 15 s; si sobra más, queda congelado, D5) y al modelo se le pide ~8 % más, porque llega a su
+ * fotograma final antes de tiempo; el montaje corta y ajusta la velocidad.
+ */
+export const LEAD_FREEZE_FRAMES = Math.round(1.2 * FPS);
+export const CLIP_MIN_FRAMES = CLIP_MIN_SEC * FPS;
+export const CLIP_MAX_FRAMES = CLIP_MAX_SEC * FPS;
+export { CLIP_ASK_FACTOR, secondsFor };
+
+/**
+ * Plan con congelado entre transiciones (hito 14, ADR-189). Los inicios salen como en `planTimeline` (el primer clip en
+ * 0; cada uno LEAD antes de su ancla, sin el caso aparte del párrafo; al menos 4 s después del anterior; si no cabe
+ * antes del final, el plano se descarta). `freezeFrames(shot)`: el congelado de ese plano en frames. El último clip
+ * anima hasta el fin de la voz menos su congelado y su hueco llega a lo que dure su animación más END_HOLD (ADR-157),
+ * nunca menos que la voz.
+ */
+export function planFreeze(input: Omit<PlanInput, 'clipFrames' | 'paragraphStartFrames'> & { freezeFrames: (shot: number) => number }): PlannedClip[] {
+  const lead = input.leadFrames ?? LEAD_FREEZE_FRAMES;
+  const minF = input.minFrames ?? Math.round(1.5 * FPS);
+  const hold = input.endHoldFrames ?? END_HOLD_FRAMES;
+  const out: PlannedClip[] = [];
+  input.anchorFrames.forEach((anchor, shot) => {
+    let start = 0;
+    if (out.length) start = Math.max(anchor - lead, out[out.length - 1].startFrame + CLIP_MIN_FRAMES);
+    if (out.length > 0 && start > input.totalFrames - minF) return; // no cabe
+    out.push({ shot, startFrame: start, slotEndFrame: input.totalFrames });
+  });
+  for (let i = 0; i < out.length - 1; i++) out[i].slotEndFrame = out[i + 1].startFrame;
+  out.forEach((p, i) => {
+    const last = i === out.length - 1;
+    p.anim = animFramesFor({ startFrame: p.startFrame, slotEndFrame: p.slotEndFrame, freezeFrames: input.freezeFrames(p.shot), last, voiceFrames: input.totalFrames });
+    p.seconds = secondsFor(p.anim);
+    if (last) p.slotEndFrame = Math.max(input.totalFrames, p.startFrame + p.anim + hold);
+  });
+  return out;
+}
+
+/** El último clip de la regla del congelado, con la animación que de verdad trae (va a velocidad normal, ADR-189). */
+export function holdLastFreeze(plan: PlannedClip[], voiceFrames: number, animFrames: number, holdFrames = END_HOLD_FRAMES): PlannedClip[] {
+  const last = plan[plan.length - 1];
+  if (!last) return plan;
+  const end = Math.max(voiceFrames, last.startFrame + animFrames + holdFrames);
+  if (last.anim === animFrames && last.slotEndFrame === end) return plan;
+  return [...plan.slice(0, -1), { ...last, anim: animFrames, slotEndFrame: end }];
+}
+
+/**
  * Segmentos de un solo clip (el clip y, si no llena su hueco, su congelado). Solo dependen de ese clip y
  * de su hueco en el plan: el post de cada clip puede hacerse en cuanto llega (hito 6, ADR-056).
  */
@@ -91,7 +147,8 @@ export function clipSegments(plan: PlannedClip[], i: number, delivered: number):
   const p = plan[i];
   const nn = String(i + 1).padStart(2, '0');
   const slot = p.slotEndFrame - p.startFrame;
-  const len = Math.min(delivered, slot);
+  // Regla del congelado (ADR-189): la animación ocupa lo que dice el plan (el montaje ajusta la velocidad).
+  const len = Math.min(p.anim ?? delivered, slot);
   const segs: Segment[] = [{ name: `clip${nn}`, kind: 'clip', clip: i, startFrame: p.startFrame, endFrame: p.startFrame + len }];
   if (len < slot) segs.push({ name: `clip${nn}ex`, kind: 'freeze', clip: i, startFrame: p.startFrame + len, endFrame: p.slotEndFrame });
   return segs;
@@ -119,6 +176,11 @@ export function paragraphStarts(durations: number[], pauseSec = 0.5, gridFrames 
 }
 
 export const totalFramesFor = (voiceEndSec: number) => Math.ceil(voiceEndSec * FPS - 1e-6);
+
+/** Plan con congelado de los planos (hito 14, ADR-189): cada uno anclado a su palabra, con el congelado de cada plano. */
+export function planShotsFreeze(words: TimedWord[], shots: Shot[], totalFrames: number, freezeFrames: (shot: number) => number, leadFrames?: number) {
+  return planFreeze({ anchorFrames: shots.map((sh) => Math.round(words[sh.anchorWordIndex].start * FPS)), totalFrames, freezeFrames, leadFrames });
+}
 
 /** Plan de la línea de tiempo de los planos: cada uno anclado a su palabra (el primero de un párrafo, a su inicio). */
 export function planShots(words: TimedWord[], shots: Shot[], paragraphs: { startSec: number }[], totalFrames: number, leadFrames?: number) {

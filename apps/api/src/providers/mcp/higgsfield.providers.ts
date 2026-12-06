@@ -253,7 +253,7 @@ export class HiggsfieldVideo implements VideoPort {
         prompt: r.prompt,
         aspect_ratio: '16:9',
         resolution: '2K',
-        duration: this.cfg.clipSeconds,
+        duration: r.seconds ?? this.cfg.clipSeconds,
         declined_preset_id: this.cfg.declinedPresetId,
         medias: [
           { role: 'start_image', value: r.start.ref },

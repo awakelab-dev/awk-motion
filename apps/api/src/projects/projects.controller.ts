@@ -2,7 +2,7 @@ import { BadRequestException, Body, ConflictException, Controller, Delete, Get, 
 import type { Response } from 'express';
 import { z } from 'zod';
 import { ensureUnclassified, type Db } from '@wilox/db';
-import type { AuthUser, ProjectNotEmpty, ProjectsResponse, ProjectSummary } from '@wilox/shared';
+import { FREEZE_MAX_SEC, type AuthUser, type ProjectNotEmpty, type ProjectsResponse, type ProjectSummary } from '@wilox/shared';
 import { CurrentUser } from '../auth/decorators.js';
 import { DB } from '../db/db.module.js';
 import { DownloadsService } from '../downloads/downloads.service.js';
@@ -113,6 +113,16 @@ export class ProjectsController {
     if (reserved) throw new BadRequestException(reserved);
     const p = await this.db.project.create({ data: { ownerId: user.id, name, description: description || null } });
     return this.summary(p.id, user);
+  }
+
+  /** Congelado entre transiciones de los videos nuevos del proyecto (hito 14, ADR-192): de 0 a 6 s, sin costo. */
+  @Patch(':id/freeze')
+  async setFreeze(@Param('id') id: string, @Body() body: unknown, @CurrentUser() user: AuthUser): Promise<ProjectSummary> {
+    await this.own(id, user);
+    const r = z.object({ sec: z.number().int().min(0).max(FREEZE_MAX_SEC) }).safeParse(body ?? {});
+    if (!r.success) throw new BadRequestException(`El congelado va de 0 a ${FREEZE_MAX_SEC} s, en segundos enteros.`);
+    await this.db.project.update({ where: { id }, data: { freezeSec: r.data.sec } });
+    return this.summary(id, user);
   }
 
   @Patch(':id')

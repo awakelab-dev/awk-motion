@@ -86,11 +86,13 @@ export class MockImages implements ImagePort {
     const out: ImageResult[] = [];
     for (const [i, r] of requests.entries()) {
       await wait(1500);
-      const color = PALETTE[i % PALETTE.length];
+      // Cada fotograma (Knn) con su color y su posición: así los clips simulados se mueven (hito 14, ADR-189).
+      const k = Number(r.outBase.match(/K(\d+)/)?.[1] ?? i);
+      const color = PALETTE[k % PALETTE.length];
       const path = `${r.outBase}.png`;
       await ffmpeg([
         '-f', 'lavfi', '-i', `color=c=0x011932:s=${OUTPUT_WIDTH}x${OUTPUT_HEIGHT}`,
-        '-vf', `drawbox=x=${200 + i * 140}:y=420:w=900:h=600:color=${color}@0.9:t=fill,drawbox=x=0:y=1320:w=${OUTPUT_WIDTH}:h=40:color=${color}:t=fill`,
+        '-vf', `drawbox=x=${200 + (k % 7) * 220}:y=${300 + (k % 3) * 180}:w=900:h=600:color=${color}@0.9:t=fill,drawbox=x=0:y=1320:w=${OUTPUT_WIDTH}:h=40:color=${color}:t=fill`,
         '-frames:v', '1', '-update', '1', path,
       ]);
       const res = { key: r.key, path, ref: path };
@@ -132,8 +134,14 @@ export class MockVideo implements VideoPort {
 
   async generate(requests: VideoRequest[], onItem?: OnItem<VideoResult>): Promise<VideoResult[]> {
     const out: VideoResult[] = [];
-    const d = (CLIP_FRAMES / FPS).toFixed(6);
     for (const r of requests) {
+      // Hito 14 (ADR-189): con duración pedida, n × 24 + 3 frames que arrancan ~0,1·n tarde y llegan ~10 % antes (como
+      // MiniMax, ADR-187); sin ella, el clip de 5 s de siempre.
+      const sec = r.seconds;
+      const frames = sec ? sec * FPS + 3 : CLIP_FRAMES;
+      const d = (frames / FPS).toFixed(6);
+      const xfade = sec ? `xfade=transition=fade:duration=${(0.8 * sec).toFixed(2)}:offset=${(0.1 * sec).toFixed(2)}` : 'xfade=transition=smoothleft:duration=3:offset=1';
+      const fadeOut = sec ? `afade=t=out:st=${(0.3 * sec).toFixed(2)}:d=${(0.5 * sec).toFixed(2)}` : 'afade=t=out:st=1.5:d=2.5';
       let id = r.resumeTaskId;
       let at = Date.now();
       const known = id ? await this.edit((x) => x.tasks[id!]) : undefined;
@@ -153,7 +161,7 @@ export class MockVideo implements VideoPort {
         '-loop', '1', '-t', d, '-i', r.end.path,
         // Audio nativo simulado (hito 6): como MiniMax, AAC 32 kHz estéreo; un "whoosh" de ruido rosa.
         '-f', 'lavfi', '-t', d, '-i', `anoisesrc=color=pink:amplitude=${(0.15 + Math.random() * 0.5).toFixed(2)}:sample_rate=32000`,
-        '-filter_complex', `[0:v]${FIT_2K},fps=${FPS},format=yuv420p[a];[1:v]${FIT_2K},fps=${FPS},format=yuv420p[b];[a][b]xfade=transition=smoothleft:duration=3:offset=1,trim=end_frame=${CLIP_FRAMES}[v];[2:a]aformat=channel_layouts=stereo,afade=t=in:d=1,afade=t=out:st=1.5:d=2.5[s]`,
+        '-filter_complex', `[0:v]${FIT_2K},fps=${FPS},format=yuv420p[a];[1:v]${FIT_2K},fps=${FPS},format=yuv420p[b];[a][b]${xfade},trim=end_frame=${frames}[v];[2:a]aformat=channel_layouts=stereo,afade=t=in:d=1,${fadeOut}[s]`,
         '-map', '[v]', '-map', '[s]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '32000', r.outPath,
       ]);
       const res = { key: r.key, path: r.outPath, jobId: id };

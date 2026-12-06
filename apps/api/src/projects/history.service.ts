@@ -253,6 +253,7 @@ export class HistoryService {
           ? { theme: list[0].themeKey, voiceId: list[0].voiceId, musicTrack: list[0].musicTrack ?? null, soundMode: (list[0].soundMode as SoundMode | null) ?? 'model' }
           : undefined,
         voice: voiceOf(p),
+        freezeSec: p.freezeSec,
         access: {
           role: projectRole(p, this.access.viewer(user), p.shares.some((x) => x.userId === user.id)) ?? 'admin',
           owner: p.owner,

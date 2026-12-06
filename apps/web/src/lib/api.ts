@@ -27,6 +27,7 @@ import type {
   ClipSoundMode,
   SoundMode,
   AppInfo,
+  FreezeOptions,
   AuthUser,
   CreateGenerationRequest,
   CreateUserRequest,
@@ -153,6 +154,8 @@ export const projectsApi = {
   revoice: (id: string, ids: string[]) => req<RevoiceBatchResponse>(`/projects/${id}/revoice`, { method: 'POST', body: JSON.stringify({ ids }) }),
   /** Velocidad de la narración del proyecto para sus videos nuevos (hito 13a, T2, ADR-178). */
   setVoice: (id: string, speed: number) => req<ProjectVoice>(`/projects/${id}/voice`, { method: 'PATCH', body: JSON.stringify({ speed }) }),
+  /** Hito 14 (ADR-192): congelado de los videos nuevos del proyecto. */
+  setFreeze: (id: string, sec: number) => req<ProjectSummary>(`/projects/${id}/freeze`, { method: 'PATCH', body: JSON.stringify({ sec }) }),
   /** «Cambiar velocidad» de varios videos del proyecto (sin pedir voz ni clips). */
   speedCandidates: (id: string) => req<SpeedCandidate[]>(`/projects/${id}/speed`),
   speed: (id: string, ids: string[], speed: number) => req<SpeedBatchResponse>(`/projects/${id}/speed`, { method: 'POST', body: JSON.stringify({ ids, speed }) }),
@@ -238,6 +241,9 @@ export const api = {
     `/api/voice-sample?${new URLSearchParams({ model: o.model, speed: String(o.speed), ...(o.voiceId ? { voiceId: o.voiceId } : {}) })}`,
   /** «Dividir en dos» (hito 10, T3, ADR-130). */
   splitInfo: (id: string, index: number) => req<ClipSplitInfo>(`/generations/${id}/clips/${index}/split`),
+  /** Hito 14 (ADR-191/192): opciones del congelado del video o de un clip, y cambiarlo. */
+  freezeOptions: (id: string, clip?: number) => req<FreezeOptions>(`/generations/${id}/freeze${clip ? `?clip=${clip}` : ''}`),
+  setFreeze: (id: string, body: { sec: number | null; clip?: number }) => req<RunState>(`/generations/${id}/freeze`, { method: 'POST', body: JSON.stringify(body) }),
   splitClip: (id: string, index: number) => req<RunState>(`/generations/${id}/clips/${index}/split`, { method: 'POST' }),
   move: (id: string, projectId: string) => req<GenerationSummary>(`/generations/${id}`, { method: 'PATCH', body: JSON.stringify({ projectId }) }),
   prompts: (id: string) => req<PromptSummary[]>(`/generations/${id}/prompts`),

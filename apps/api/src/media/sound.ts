@@ -116,3 +116,52 @@ export async function remuxSegmentSound(segment: string, soundWav: string, frame
     output,
   ]);
 }
+
+/** atempo solo acepta 0,5–2 por instancia: se encadenan. */
+export function atempoChain(tempo: number): string[] {
+  const out: string[] = [];
+  let r = tempo;
+  while (r > 2) {
+    out.push('atempo=2');
+    r /= 2;
+  }
+  while (r < 0.5) {
+    out.push('atempo=0.5');
+    r /= 0.5;
+  }
+  out.push(`atempo=${r.toFixed(6)}`);
+  return out;
+}
+
+/**
+ * Sonido nativo del clip con la velocidad del video (hito 14, ADR-189): de `fromSec` a `fromSec + srcSec` del clip en
+ * bruto, con atempo = srcSec / outSec, la ganancia, el limitador y los fundidos de `renderModelSound`.
+ */
+export async function renderModelSoundRetimed(input: string, fromSec: number, srcSec: number, outSec: number, gainDb: number, output: string) {
+  const fin = Math.min(FADE_IN_SEC, outSec / 4);
+  const fout = Math.min(FADE_OUT_SEC, outSec / 3);
+  await ffmpeg([
+    '-i',
+    input,
+    '-vn',
+    '-af',
+    [
+      `atrim=${fromSec.toFixed(6)}:${(fromSec + srcSec).toFixed(6)}`,
+      'asetpts=N/SR/TB',
+      'aresample=48000',
+      'aformat=sample_fmts=fltp:channel_layouts=stereo',
+      ...atempoChain(srcSec / outSec),
+      `volume=${gainDb.toFixed(1)}dB`,
+      'alimiter=limit=0.891:level=0',
+      `afade=t=in:d=${fin.toFixed(3)}`,
+      `afade=t=out:st=${(outSec - fout).toFixed(3)}:d=${fout.toFixed(3)}`,
+      'apad',
+      `atrim=0:${outSec.toFixed(6)}`,
+    ].join(','),
+    '-c:a',
+    'pcm_s16le',
+    '-ar',
+    '48000',
+    output,
+  ]);
+}

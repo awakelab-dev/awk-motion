@@ -383,25 +383,74 @@ function mediaFramesBlock(shot: Shot): string {
 }
 
 /** Prompt de clip corto (como el piloto): bible corta + resúmenes de inicio y fin + beats. */
-export function clipVideoPrompt(t: ThemeStyle, shotNumber: number, shot: Shot, startSummary: string): string {
+/**
+ * Regla del congelado entre transiciones (hito 14, ADR-190): el clip dura `seconds` (la animación del storyboard, de 0 a
+ * 5 s, se estira a esa duración), se mueve sin tiempos muertos y llega a su fotograma final recién al terminar (la
+ * quietud, si la hay, la pone el congelado); los textos nuevos aparecen cuando la voz los dice y nunca quedan encima de
+ * los objetos (ADR-187). Sin estas opciones, el prompt de siempre (golden).
+ */
+export interface ClipPromptTiming {
+  /** Segundos que se piden al modelo (enteros de 4 a 15). */
+  seconds: number;
+  /** Último clip del video: conserva el cierre calmo (después queda quieto hasta el final). */
+  last?: boolean;
+  /** Textos nuevos del fotograma final y el segundo del clip en que la voz empieza a decirlos. */
+  texts?: { text: string; sec: number }[];
+}
+
+const r1 = (x: number) => (Math.round(x * 10) / 10).toFixed(1);
+
+/** Bloque de la regla del congelado: movimiento continuo, TEXT TIMING y capas (ADR-187/190). */
+function freezeBlock(o: ClipPromptTiming): string {
+  const n = o.seconds;
+  const lines = [
+    o.last
+      ? 'CONTINUOUS SHOT: motion starts on the very first frame and never pauses until the composition lands on the provided end frame in the final second.'
+      : `CONTINUOUS SHOT (no pause before or after it): motion starts on the very first frame and never stops, with no idle or frozen moments anywhere in the ${n} seconds. Where the timeline says "settle" or "hold", keep a gentle continuous motion instead (soft bob, drift, slow push-in). The composition reaches the provided end frame only in the final 0.3 seconds, not earlier.`,
+  ];
+  const texts = (o.texts ?? []).filter((x) => x.text.trim());
+  if (texts.length) {
+    const items = texts.map((x) => {
+      const text = x.text.replaceAll(' / ', ' ');
+      const ready = Math.min(Math.max(1, x.sec + 0.3), n - 0.3);
+      const from = Math.max(0, Math.min(x.sec - 0.3, ready - 0.4));
+      return x.sec < 0.7 ? `"${text}" fully readable by ${r1(ready)}s` : `"${text}" starts appearing at ${r1(from)}s and is fully readable by ${r1(ready)}s`;
+    });
+    lines.push(`TEXT TIMING (synced to the narration, in seconds from the start of this clip; where it conflicts with the timeline above, TEXT TIMING wins): ${items.join('; ')}.`);
+  }
+  lines.push(
+    "LAYERING: while the shot moves, nothing passes in front of or behind a readable text, and a text never becomes readable on top of an object that is still crossing its area: objects move out of a text's area before the text appears. The final layout is exactly the end frame.",
+  );
+  return lines.join('\n');
+}
+
+export function clipVideoPrompt(t: ThemeStyle, shotNumber: number, shot: Shot, startSummary: string, timing?: ClipPromptTiming): string {
   const nn = String(shotNumber).padStart(2, '0');
-  const beats = shot.animation.map((b) => `${b.from.toFixed(1)}-${b.to.toFixed(1)}s: ${b.action}`).join('\n');
+  // Con congelado (ADR-190) los tramos de 0 a 5 s se estiran a la duración pedida.
+  const k = timing ? timing.seconds / 5 : 1;
+  const sec = (x: number) => (timing ? r1(x * k) : x.toFixed(1));
+  const beats = shot.animation.map((b) => `${sec(b.from)}-${sec(b.to)}s: ${b.action}`).join('\n');
   const media = shot.keyframe.mediaFrames;
   const frames = media.length ? mediaFramesBlock(shot) : '';
   const hasVideo = media.some((m) => m.kind === 'video');
   const hasStill = media.some((m) => m.kind === 'still');
   // Con marcos de video no se pide el último segundo quieto: congelaba el metraje (ADR-081). El clip sigue
   // terminando en el fotograma final; el congelado sale de su último cuadro real.
-  const endState = hasVideo
-    ? `END STATE: ${shot.endState} Layout, texts and frame borders end exactly as in the provided end frame (the last frame will be held as a freeze-frame); only the footage inside the video frames is still moving at the end.`
-    : `END STATE: ${shot.endState} The final second is calm, nearly static and identical to the provided end frame (it will be held as a freeze-frame).`;
+  const continuous = timing && !timing.last;
+  const endState = continuous
+    ? hasVideo
+      ? `END STATE: ${shot.endState} Layout, texts and frame borders end exactly as in the provided end frame on the very last frame; only the footage inside the video frames is still moving at the end. The video continues from this exact frame.`
+      : `END STATE: ${shot.endState} Keep a gentle motion right up to the last frame, which matches the provided end frame exactly; the video continues from this exact frame.`
+    : hasVideo
+      ? `END STATE: ${shot.endState} Layout, texts and frame borders end exactly as in the provided end frame (the last frame will be held as a freeze-frame); only the footage inside the video frames is still moving at the end.`
+      : `END STATE: ${shot.endState} The final second is calm, nearly static and identical to the provided end frame (it will be held as a freeze-frame).`;
   const avoidMedia = `, ${[hasVideo ? 'video frames frozen like photos' : '', hasStill ? 'motion inside the still photo frames' : ''].filter(Boolean).join(', ')}`;
   const words = shot.keyframe.texts.map((s) => `"${s.replaceAll(' / ', ' ')}"`).join(', ');
   const prompt = `${t.clipBible}
 
-SHOT ${nn} - ${shot.title} (5 seconds): animate from the provided START frame (${startSummary}) to the provided END frame (${shot.keyframe.summary}).
+SHOT ${nn} - ${shot.title} (${timing ? timing.seconds : 5} seconds): animate from the provided START frame (${startSummary}) to the provided END frame (${shot.keyframe.summary}).
 ${beats}${frames}
-Everything lands EXACTLY on the provided end frame composition.
+Everything lands EXACTLY on the provided end frame composition.${timing ? `\n\n${freezeBlock(timing)}` : ''}
 
 ${endState}
 

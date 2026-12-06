@@ -82,6 +82,7 @@ export async function persistRun(db: Db, d: RunData, o: PersistOpts): Promise<vo
     voiceSeed: s.voiceSeed ?? null,
     voiceSpeed: s.voiceSpeed ?? null,
     syncRule: s.syncRule ?? null,
+    freezeSec: s.freezeSec ?? null,
     script: s.script ? json(s.script) : Prisma.DbNull,
     inserts: s.inserts?.length ? json(s.inserts)! : Prisma.DbNull,
     text: s.text,
@@ -167,8 +168,10 @@ export async function persistRun(db: Db, d: RunData, o: PersistOpts): Promise<vo
           taskId: cl.taskId ?? null,
           soundMode: cl.soundMode ?? null,
           soundLufs: cl.soundLufs ?? null,
+          freezeSec: cl.freezeSec ?? null,
+          seconds: cl.seconds ?? null,
         };
-        const ver = { path: current ? rel(current) : null, prompt: cl.prompt };
+        const ver = { path: current ? rel(current) : null, prompt: cl.prompt, seconds: cl.seconds ?? null };
         const rowChanged = changed(c, `c${cl.index}`, row);
         const verChanged = changed(c, `c${cl.index}v${cl.version}`, ver);
         if (!rowChanged && !verChanged) continue;
@@ -182,7 +185,7 @@ export async function persistRun(db: Db, d: RunData, o: PersistOpts): Promise<vo
           await tx.clipVersion.upsert({
             where: { clipId_version: { clipId: clip.id, version: cl.version } },
             create: { clipId: clip.id, version: cl.version, ...ver },
-            update: { prompt: ver.prompt, ...(ver.path ? { path: ver.path } : {}) },
+            update: { prompt: ver.prompt, seconds: ver.seconds, ...(ver.path ? { path: ver.path } : {}) },
           });
       }
       if (o.newLogs?.length)
@@ -248,6 +251,8 @@ export async function loadRun(db: Db, id: string, dirOf: (relDir: string) => str
       taskId: c.taskId ?? undefined,
       soundMode: (c.soundMode as ClipState['soundMode']) ?? undefined,
       soundLufs: c.soundLufs,
+      freezeSec: c.freezeSec ?? undefined,
+      seconds: c.seconds ?? undefined,
     };
   });
   const copy = g.themeCopy as unknown as { style: ThemeStyle; references?: { path: string; ref?: string; typography?: boolean }[] };
@@ -268,6 +273,7 @@ export async function loadRun(db: Db, id: string, dirOf: (relDir: string) => str
     voiceSeed: g.voiceSeed ?? undefined,
     voiceSpeed: g.voiceSpeed ?? undefined,
     syncRule: g.syncRule === 'v2' || g.syncRule === 'v3' ? g.syncRule : undefined,
+    freezeSec: g.freezeSec ?? undefined,
     script: (g.script as unknown as RunState['script']) ?? undefined,
     text: g.text,
     status: g.status,

@@ -24,7 +24,7 @@ import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Request, Response } from 'express';
 import { map, type Observable } from 'rxjs';
 import { z } from 'zod';
-import { FPS, SYNC_RULE, KEYFRAME_REFS_MAX, MAX_REFERENCES_IN_PROMPT, SOUND_MODES, type SoundMode, type ThemeStyle, type AuthUser, type GenerationSummary, type HistoryResponse, type PromptSummary, type RunState } from '@wilox/shared';
+import { clampFreeze, FPS, FREEZE_MAX_SEC, SYNC_RULE, KEYFRAME_REFS_MAX, MAX_REFERENCES_IN_PROMPT, SOUND_MODES, type SoundMode, type ThemeStyle, type AuthUser, type GenerationSummary, type HistoryResponse, type PromptSummary, type RunState } from '@wilox/shared';
 import { CurrentUser } from '../auth/decorators.js';
 import { Inject } from '@nestjs/common';
 import type { Db } from '@wilox/db';
@@ -46,6 +46,7 @@ import { PublicationsService } from '../publications/publications.service.js';
 import { TrashService } from '../trash/trash.service.js';
 import { AccessService } from '../access/access.service.js';
 import { splitParagraphs } from '../pipeline/text.js';
+import { freezeForNewVideo, freezeRuleOn } from '../freeze/project-freeze.js';
 import { sendToEnd } from '../projects/video-order.js';
 import { voiceForNewVideo } from '../voice/project-voice.js';
 import { VoiceProjectService } from '../voice/voice-project.service.js';
@@ -63,6 +64,8 @@ const CreateSchema = z.object({
   musicTrack: z.string().max(200).nullable().optional(),
   // Hito 6 (ADR-059): sonido de los clips; sin el campo, el del modelo.
   soundMode: z.enum(SOUND_MODES).optional(),
+  // Hito 14 (ADR-192): congelado de este video (s, entero); sin el campo, el del proyecto.
+  freezeSec: z.number().int().min(0).max(FREEZE_MAX_SEC).optional(),
   // Hito 5 (ADR-049): guion importado, una fila por párrafo del texto.
   script: z
     .object({
@@ -83,6 +86,7 @@ const CreateSchema = z.object({
     })
     .optional(),
 });
+const FreezeSchema = z.object({ sec: z.number().int().min(0).max(30).nullable(), clip: z.number().int().min(1).optional() });
 const VersionSchema = z.object({
   text: z.string().trim().min(20, 'El texto es demasiado corto.').max(20_000, 'El texto es demasiado largo para un solo video.'),
   voiceId: z.string().optional(),
@@ -224,7 +228,19 @@ export class GenerationsController {
     // Láminas tipográficas del tema (ADR-094): van en la copia, detrás de las referencias de estilo.
     const sheets = this.themes.typographyPaths(theme);
     const soundMode = parsed.data.soundMode ?? 'model';
-    return this.launch(user, { text, themeKey: theme, style, refs: [...refs.map((abs) => ({ abs })), ...sheets.map((abs) => ({ abs, typography: true }))], voiceId, musicTrack, soundMode, script, projectId, parentId: parentId ?? null });
+    return this.launch(user, {
+      text,
+      themeKey: theme,
+      style,
+      refs: [...refs.map((abs) => ({ abs })), ...sheets.map((abs) => ({ abs, typography: true }))],
+      voiceId,
+      musicTrack,
+      soundMode,
+      script,
+      projectId,
+      parentId: parentId ?? null,
+      freezeSec: parsed.data.freezeSec,
+    });
   }
 
   /**
@@ -272,6 +288,8 @@ export class GenerationsController {
       script?: RunState['script'];
       projectId: string;
       parentId: string | null;
+      /** Hito 14 (ADR-192): el congelado elegido al crear; sin el campo, el del proyecto. */
+      freezeSec?: number;
     },
   ): Promise<RunState> {
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '-');
@@ -293,6 +311,8 @@ export class GenerationsController {
     // Voz del proyecto (hito 13a, ADR-177): en v4, por párrafo con la semilla del proyecto; en MCP, siempre v3.
     const voice = this.providers.mode === 'mcp' ? undefined : await voiceForNewVideo(this.db, o.projectId);
     const v4 = voice?.model === 'v4';
+    // Congelado entre transiciones (hito 14, ADR-188): el del proyecto al crearse; en MCP, la regla de antes.
+    const freezeSec = freezeRuleOn() && this.providers.mode !== 'mcp' ? (o.freezeSec !== undefined ? clampFreeze(o.freezeSec) : await freezeForNewVideo(this.db, o.projectId)) : undefined;
     const rec = this.store.create(
       {
         id,
@@ -311,6 +331,7 @@ export class GenerationsController {
         syncRule: SYNC_RULE,
         // Velocidad de la narración del proyecto (T2, ADR-178): se aplica al pedir la voz.
         ...(voice && Math.abs(voice.speed - 1) > 1e-3 ? { voiceSpeed: voice.speed } : {}),
+        ...(freezeSec !== undefined ? { freezeSec } : {}),
         script: o.script,
         text: o.text,
         status: 'queued',
@@ -358,6 +379,42 @@ export class GenerationsController {
     const rec = await this.rec(id, user);
     try {
       return this.pipeline.splitInfo(rec, index);
+    } catch (e) {
+      throw new BadRequestException((e as Error).message);
+    }
+  }
+
+  /**
+   * Congelado entre transiciones (hito 14, ADR-191): con cada valor posible (del video o, con `?clip=n`, de un clip), los
+   * segundos de cada clip, el congelado que queda y qué habría que generar. Para las barras y el aviso de gasto.
+   */
+  /**
+   * Cambiar el congelado del video (`clip` ausente) o de un clip (`sec` null = vuelve a heredar el del video), hito 14,
+   * ADR-192. En la revisión de fotogramas (sin clips todavía) es gratis: solo se rehace el plan. En un video terminado (T7,
+   * ADR-193) se regeneran solo los clips que cambian de duración y se vuelve a unir el final.
+   */
+  @Post(':id/freeze')
+  async setFreeze(@Param('id') id: string, @Body() body: unknown, @Headers('x-confirm-change') confirm: string | undefined, @CurrentUser() user: AuthUser): Promise<RunState> {
+    const r = FreezeSchema.safeParse(body ?? {});
+    if (!r.success) throw new BadRequestException('El congelado va en segundos enteros.');
+    // T7 (ADR-193): en un video terminado se rehacen clips y el final; si está publicado, el aviso de siempre (T3c).
+    await this.publications.guardVideo(id, user.id, confirm === '1');
+    const rec = await this.rec(id, user);
+    this.sameMode(rec);
+    if (!freezeRuleOn()) throw new BadRequestException('El congelado entre transiciones todavía no está encendido.');
+    try {
+      this.pipeline.setFreeze(rec, r.data);
+    } catch (e) {
+      throw new BadRequestException((e as Error).message);
+    }
+    return rec.state;
+  }
+
+  @Get(':id/freeze')
+  async freezeOptions(@Param('id') id: string, @Query('clip') clip: string | undefined, @CurrentUser() user: AuthUser) {
+    const rec = await this.rec(id, user);
+    try {
+      return this.pipeline.freezeOptions(rec, clip ? Number(clip) : undefined);
     } catch (e) {
       throw new BadRequestException((e as Error).message);
     }

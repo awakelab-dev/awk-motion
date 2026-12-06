@@ -34,7 +34,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { RUN_STEPS, SYNC_RULE, type PublicationInfo, type ClipLogo, type ClipState, type InsertState, type VideoDelivery, type VideoShare, type KeyframeState, type MediaRulePlan, type MusicTrackInfo, type PromptSummary, type RunState, type SoundMode } from '@wilox/shared';
+import { FREEZE_DEFAULT_SEC, RUN_STEPS, SYNC_RULE, type FreezeOptions, type PublicationInfo, type ClipLogo, type ClipState, type InsertState, type VideoDelivery, type VideoShare, type KeyframeState, type MediaRulePlan, type MusicTrackInfo, type PromptSummary, type RunState, type SoundMode } from '@wilox/shared';
 import { MusicPicker, trackTitle } from '@/components/MusicPicker';
 import { DownloadDialog } from '@/components/DownloadDialog';
 import { PublicationsPanel } from '@/components/delivery/PublicationsPanel';
@@ -53,8 +53,11 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
 import { api } from '@/lib/api';
+import { FreezeSlider } from '@/components/freeze/FreezeSlider';
+import { freezeLabel, optionNote, useCostUnits, useFreezeRule } from '@/lib/freeze';
+import { FreezeChange } from '@/components/freeze/FreezeChange';
 import { ChangeCancelled } from '@/lib/confirm';
-import { clipsFor, confirmSpend, useCostText } from '@/lib/spend';
+import { clipsFor, clipsWork, confirmSpend, useCostText } from '@/lib/spend';
 import { cn } from '@/lib/utils';
 import { useVoiceName } from '@/lib/voices';
 import { SpeedPicker, speedText } from '@/components/voice/SpeedPicker';
@@ -473,7 +476,7 @@ function SharePanel({ run }: { run: RunState }) {
 
 function Keyframes({ run }: { run: RunState }) {
   const reviewing = run.status === 'awaiting_approval';
-  const clipsCost = useCostText({ clips: run.clips.length });
+  const clipsCost = useCostText(clipsWork(run));
   const [approving, setApproving] = useState(false);
   const [err, setErr] = useState<string>();
   const [zoom, setZoom] = useState<KeyframeState>();
@@ -530,6 +533,7 @@ function Keyframes({ run }: { run: RunState }) {
           <KeyframeCard key={k.index} run={run} k={k} reviewing={reviewing} onZoom={() => setZoom(k)} />
         ))}
       </CardContent>
+      {reviewing && !correcting && <FreezeReviewBar run={run} />}
       {reviewing && (
         <div className="bg-card/95 sticky bottom-0 flex flex-col gap-3 rounded-b-xl border-t px-5 py-4 backdrop-blur sm:flex-row sm:items-center sm:justify-between">
           <div className="text-xs">
@@ -1102,6 +1106,9 @@ function Corrections({
       setBusy(undefined);
     }
   };
+  /** Congelado entre transiciones del video (hito 14, T7, ADR-193). */
+  const freezeOn = useFreezeRule();
+  const [freezeOpen, setFreezeOpen] = useState(false);
   /** «Cambiar velocidad» (hito 13a, T2, ADR-178): sin pedir voz ni clips. */
   const [speedOpen, setSpeedOpen] = useState(false);
   const [speed, setSpeed] = useState(run.voiceSpeed ?? 1);
@@ -1201,7 +1208,7 @@ function Corrections({
     const ok = await confirmSpend({
       title: 'Aplicar la regla a este video',
       body: `Las imágenes de cada fotograma pasan a ser video o foto según cuántas haya. Se rehacen ${ruleClips} clip(s) y el render; los fotogramas no cambian y el final anterior se conserva.`,
-      work: { clips: ruleClips },
+      work: rulePlan.changes.length + rulePlan.videoClips.length ? clipsWork(run, [...rulePlan.changes.map((x) => x.clip), ...(ruleAlsoVideo ? rulePlan.videoClips : [])]) : { clips: ruleClips },
       action: 'Aplicar y rehacer',
     });
     if (!ok) return;
@@ -1294,6 +1301,11 @@ function Corrections({
               {busy === 'revoice' ? <Loader2 className="animate-spin" /> : <Mic />} Rehacer locución
             </Button>
           )}
+          {freezeOn && run.status === 'done' && run.mode !== 'mcp' && (
+            <Button size="sm" variant="outline" onClick={() => setFreezeOpen((v) => !v)} disabled={!!busy} title="Segundos de congelado entre transiciones (0 = continuo): se rehacen solo los clips que cambian de duración">
+              <Timer /> Congelado ({freezeLabel(run.freezeSec)})
+            </Button>
+          )}
           {run.status === 'done' && run.mode !== 'mcp' && (
             <Button size="sm" variant="outline" onClick={() => setSpeedOpen((v) => !v)} disabled={!!busy} title="Estira la locución actual a otra velocidad: sin pedir voz ni clips (sin costo)">
               {busy === 'speed' ? <Loader2 className="animate-spin" /> : <Gauge />} Velocidad ({speedText(run.voiceSpeed ?? 1)})
@@ -1361,6 +1373,7 @@ function Corrections({
             </div>
           </div>
         )}
+        {freezeOpen && freezeOn && run.status === 'done' && <FreezeChange run={run} onDone={() => setFreezeOpen(false)} />}
         {speedOpen && run.status === 'done' && (
           <div className="grid gap-2 text-xs">
             <p className="text-muted-foreground text-[11px] leading-relaxed">
@@ -1443,5 +1456,64 @@ function VoiceBadge({ id }: { id?: string }) {
     <Badge variant="secondary" title={`Voz de ElevenLabs · ${id}`}>
       <Mic className="size-3" /> Voz {name}
     </Badge>
+  );
+}
+
+/**
+ * Congelado del video en la revisión de fotogramas (hito 14, ADR-192): la barra con el costo exacto de los clips para
+ * cada valor (GET /freeze). Cambiarlo aquí es gratis: solo se rehace el plan (aún no hay clips).
+ */
+function FreezeReviewBar({ run }: { run: RunState }) {
+  const on = useFreezeRule();
+  const units = useCostUnits();
+  const [opts, setOpts] = useState<FreezeOptions>();
+  const [sec, setSec] = useState(run.freezeSec ?? FREEZE_DEFAULT_SEC);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string>();
+  const plan = run.clips.map((c) => `${c.startFrame}-${c.slotEndFrame}`).join(',');
+  useEffect(() => {
+    if (!on) return;
+    let alive = true;
+    api.freezeOptions(run.id).then(
+      (o) => alive && setOpts(o),
+      () => alive && setOpts(undefined),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [on, run.id, run.freezeSec, plan]);
+  useEffect(() => setSec(run.freezeSec ?? FREEZE_DEFAULT_SEC), [run.freezeSec]);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  if (!on || !opts) return null;
+  const option = opts.options.find((o) => o.sec === Math.min(sec, opts.max));
+  const change = (v: number) => {
+    setSec(v);
+    setErr(undefined);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      if (v === run.freezeSec) return;
+      setBusy(true);
+      api
+        .setFreeze(run.id, { sec: v })
+        .catch((e: Error) => setErr(e.message))
+        .finally(() => setBusy(false));
+    }, 500);
+  };
+  return (
+    <div className="border-t px-5 py-3">
+      <FreezeSlider
+        value={sec}
+        max={opts.max}
+        onChange={change}
+        disabled={busy}
+        label={run.freezeSec == null ? 'Congelado entre transiciones (este video usa la regla de antes: clips de 5 s)' : 'Congelado entre transiciones'}
+        note={
+          <>
+            {option ? optionNote(units, option, 'all') : 'Calculando…'} Cambiarlo ahora es gratis: aún no hay clips.
+            {err && <span className="text-destructive block">{err}</span>}
+          </>
+        }
+      />
+    </div>
   );
 }

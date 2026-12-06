@@ -1,9 +1,11 @@
 import { AlertTriangle, FileUp, FolderOpen, Loader2, Pause, Play, RefreshCw, ScrollText, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AppInfo, GenerationScript, MusicTrackInfo, ProjectSummary, RunState, SoundMode, ThemeId, ThemeInfo, VoiceOption } from '@wilox/shared';
+import { FREEZE_DEFAULT_SEC, FREEZE_MAX_SEC, SHOT_SPACING_SEC, animFramesFor, secondsFor, type AppInfo, type GenerationScript, type MusicTrackInfo, type ProjectSummary, type RunState, type SoundMode, type ThemeId, type ThemeInfo, type VoiceOption } from '@wilox/shared';
 import { ImportDialog } from '@/components/ImportDialog';
 import { MusicPicker } from '@/components/MusicPicker';
 import { SoundPicker } from '@/components/SoundPicker';
+import { FreezeSlider } from '@/components/freeze/FreezeSlider';
+import { secondsCost, useCostUnits } from '@/lib/freeze';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -93,6 +95,9 @@ export function Composer({
   const [musicError, setMusicError] = useState<string>();
   /** Sonido de los clips (hito 6, ADR-059): el del modelo por defecto. */
   const [sound, setSound] = useState<SoundMode>('model');
+  // Hito 14 (ADR-192): congelado de este video (por defecto, el del proyecto).
+  const [freeze, setFreeze] = useState<number>(FREEZE_DEFAULT_SEC);
+  const units = useCostUnits();
   const initialMusic = useRef<string | null>(null);
   useEffect(() => {
     api.music().then(
@@ -143,6 +148,9 @@ export function Composer({
    * por proyecto; al recrear un video mandan los de ese video.
    */
   const target = projects.find((p) => p.id === effectiveProject);
+  useEffect(() => {
+    setFreeze(target?.freezeSec ?? FREEZE_DEFAULT_SEC);
+  }, [target?.id, target?.freezeSec]);
   /**
    * Temas (hito 11, ADR-142): en un proyecto de otro dueño, además de los míos, los de su dueño (se usan, no se editan).
    */
@@ -236,6 +244,7 @@ export function Composer({
           ...(music !== undefined ? { musicTrack: music } : {}),
           soundMode: sound,
           ...(script ? { script } : {}),
+          ...(info?.freezeRule ? { freezeSec: freeze } : {}),
         }),
       );
       onPrefillClear();
@@ -414,6 +423,22 @@ export function Composer({
           <div className="text-xs font-medium">Sonido de los clips</div>
           <SoundPicker value={sound} onChange={setSound} disabled={disabled} />
         </div>
+
+        {info?.freezeRule && (
+          <FreezeSlider
+            value={freeze}
+            max={FREEZE_MAX_SEC}
+            onChange={setFreeze}
+            disabled={disabled}
+            note={(() => {
+              // Aproximado (aún no hay storyboard): un plano cada ~7 s; el costo exacto sale en la revisión de fotogramas.
+              const n = clipsFor(text);
+              const per = secondsFor(animFramesFor({ startFrame: 0, slotEndFrame: Math.round(SHOT_SPACING_SEC * 24), freezeFrames: freeze * 24 }));
+              const cost = secondsCost(units, n * per);
+              return `≈ ${n} clip${n > 1 ? 's' : ''} de ~${per} s${cost ? ` · ${cost} de video` : ''} (aproximado; el exacto, al revisar los fotogramas).`;
+            })()}
+          />
+        )}
 
         {prefill && (
           <div className="border-primary/30 bg-primary/10 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">

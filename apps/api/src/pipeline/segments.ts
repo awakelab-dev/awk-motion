@@ -22,11 +22,12 @@ export type SegmentKey =
  * Clave de un segmento. `raw` es el nombre del clip IA en bruto (cambia con cada versión del clip);
  * `sound` describe el sonido del clip (desde T3: del modelo, sintetizado, silencio, ganancia…).
  */
-export function segmentKey(seg: Segment, raw: string, sound: string, clipSeg?: Segment): SegmentKey {
+export function segmentKey(seg: Segment, raw: string, sound: string, clipSeg?: Segment, srcFrame?: number): SegmentKey {
   const frames = seg.endFrame - seg.startFrame;
   if (seg.kind === 'clip') return { format: SEGMENT_FORMAT, kind: 'clip', raw, frames, sound };
   if (!clipSeg) throw new Error(`Falta el segmento del clip de ${seg.name}.`);
-  return { format: SEGMENT_FORMAT, kind: 'freeze', raw, srcFrame: clipSeg.endFrame - clipSeg.startFrame - 1, frames };
+  // Con congelado (ADR-189) el cuadro del congelado es el de llegada del clip en bruto, no el último del segmento.
+  return { format: SEGMENT_FORMAT, kind: 'freeze', raw, srcFrame: srcFrame ?? clipSeg.endFrame - clipSeg.startFrame - 1, frames };
 }
 
 const keyFile = (dir: string, seg: Segment) => join(dir, `${seg.name}.json`);

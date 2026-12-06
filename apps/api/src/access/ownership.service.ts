@@ -90,7 +90,7 @@ export class OwnershipService {
     if (to.id === from.id) throw new BadRequestException('Elige otro usuario.');
     const projects = await this.db.project.findMany({ where: { ownerId: from.id, deletedAt: null, system: null }, select: { id: true } });
     const ids = projects.map((p) => p.id);
-    const unclassified = await this.db.project.findFirst({ where: { ownerId: from.id, system: { not: null } }, select: { id: true, voiceModel: true, voiceSeed: true, voiceSpeed: true } });
+    const unclassified = await this.db.project.findFirst({ where: { ownerId: from.id, system: { not: null } }, select: { id: true, voiceModel: true, voiceSeed: true, voiceSpeed: true, freezeSec: true } });
     const loose = unclassified ? await this.db.generation.findMany({ where: { projectId: unclassified.id, deletedAt: null }, select: { id: true } }) : [];
     let unclassifiedProjectId: string | undefined;
     await this.db.$transaction(async (tx) => {
@@ -106,6 +106,8 @@ export class OwnershipService {
             voiceModel: unclassified?.voiceModel ?? null,
             voiceSeed: unclassified?.voiceSeed ?? null,
             voiceSpeed: unclassified?.voiceSpeed ?? null,
+            // Y su congelado de los videos nuevos (hito 14, ADR-188).
+            ...(unclassified ? { freezeSec: unclassified.freezeSec } : {}),
           },
           select: { id: true },
         });

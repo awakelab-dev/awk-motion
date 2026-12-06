@@ -11,6 +11,7 @@
     "test": "vitest run",
     "import:storage": "tsx scripts/import-storage.ts",
     "probe": "tsx scripts/probe-api.ts",
+    "continuo": "tsx scripts/probe-continuo.ts",
     "compare": "tsx scripts/compare-runs.ts",
     "limits": "tsx scripts/limits.ts",
     "bench": "tsx scripts/queue-bench.ts",

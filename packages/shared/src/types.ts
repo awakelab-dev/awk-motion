@@ -117,6 +117,10 @@ export interface ClipState {
   soundMode?: ClipSoundMode;
   /** Sonoridad (LUFS) del audio nativo del modelo en este clip, antes de normalizar; null = sin sonido. */
   soundLufs?: number | null;
+  /** Congelado de este clip (hito 14, ADR-188): sin el campo, el del video (`freezeOf`). */
+  freezeSec?: number;
+  /** Duración pedida al modelo en la versión vigente (s); sin el campo, 5 (la regla de antes). */
+  seconds?: number;
 }
 
 /**
@@ -185,6 +189,11 @@ export interface RunState {
    * el clip empieza 0,5 s antes; sin el campo = la de antes (1 s antes del ancla de Opus).
    */
   syncRule?: 'v2' | 'v3';
+  /**
+   * Congelado entre transiciones (hito 14, ADR-188): segundos que la imagen queda quieta entre clips (0 = continuo); lo
+   * copia del proyecto al crearse. Sin el campo = la regla de antes (clips de 5 s y congelado variable).
+   */
+  freezeSec?: number;
   text: string;
   status: RunStatus;
   /** Mensaje corto del paso en curso. */
@@ -218,6 +227,8 @@ export interface CreateGenerationRequest {
   script?: GenerationScript;
   /** Sonido de los clips (hito 6, ADR-059); sin el campo, el del modelo. */
   soundMode?: SoundMode;
+  /** Hito 14 (ADR-192): congelado entre transiciones de este video (s, entero); sin el campo, el del proyecto. */
+  freezeSec?: number;
 }
 
 /** Un track de assets/music/ (hito 5, ADR-044). */
@@ -335,6 +346,8 @@ export interface ProjectSummary {
   defaults?: { theme: ThemeId; voiceId: string; musicTrack: string | null; soundMode?: SoundMode };
   /** Voz del proyecto (hito 13a, ADR-177): versión (v3/v4) y velocidad de la narración de los videos nuevos. */
   voice?: ProjectVoice;
+  /** Congelado entre transiciones de los videos nuevos (hito 14, ADR-188): segundos enteros de 0 a 6. */
+  freezeSec?: number;
   /** Acceso (hito 11, ADR-142): mi papel en el proyecto, su dueño, si es público y con cuántos usuarios se comparte. */
   access: ProjectAccessSummary;
 }
@@ -443,6 +456,8 @@ export interface AppInfo {
   themes: ThemeInfo[];
   defaultVoiceId: string;
   higgsfield?: { connected: boolean; authUrl?: string; error?: string };
+  /** Hito 14 (ADR-192): la regla del congelado está encendida (se ven las barras y los videos nuevos la usan). */
+  freezeRule?: boolean;
 }
 
 // ------------------------------------------------------------------ usuarios (hito 3)
@@ -676,6 +691,12 @@ export interface CostUnits {
   mode: GenerationMode;
   image?: CostUnit;
   clip?: CostUnit;
+  /**
+   * Hito 14 (ADR-191): USD por segundo de clip cobrado (lo pagado / los segundos facturados de los trabajos de video);
+   * sin trabajos medidos (`samples` 0), el precio por segundo del .env. Con congelado, el costo de un clip es sus
+   * segundos × esto.
+   */
+  clipSecond?: CostUnit;
   tts1k?: CostUnit;
   /** Locución con la voz v4 (hito 13a), por cada 1.000 caracteres; sin muestras (`samples` 0), la de v3 por la razón medida. */
   tts1kV4?: CostUnit;

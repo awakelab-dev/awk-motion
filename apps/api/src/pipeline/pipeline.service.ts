@@ -38,9 +38,14 @@ import {
   V4_MAX_CHARS,
   leadFramesFor,
   SYNC_RULE,
+  clampFreeze,
+  CLIP_LEGACY_SEC,
+  FREEZE_DEFAULT_SEC,
+  type FreezeOptions,
 } from '@wilox/shared';
 import {
   clipVideoPrompt,
+  type ClipPromptTiming,
   insertClipPrompt,
   transitionClipPrompt,
   transitionPlanSystemPrompt,
@@ -76,6 +81,9 @@ import {
   countPackets,
   videoStartTime,
   clipFrame,
+  clipTiming,
+  type ClipTiming,
+  encodeRetimedSegment,
   cutClip,
   encodeClipSegment,
   encodeFreeze,
@@ -121,7 +129,8 @@ import { nextTextFor, splitWholeVoice } from '../voice/voice-trial.js';
 import { keepGapStarts, shiftWords, v4Context, v4Starts, v4TrimWindow, v4WavGap } from '../voice/v4.js';
 import { rescaleWords, respace, sameSpeed, scaleRelative, shiftedClips, speedRatio, speedText } from '../voice/speed.js';
 import type { WordTime } from './align.js';
-import { pickSplitPoint, shiftIndexName, SPLIT_MIN_FRAMES, type SplitPoint } from './split.js';
+import { pickSplitPoint, shiftIndexName, type SplitPoint } from './split.js';
+import { freezeOptionsFor } from './freeze-options.js';
 import { planPause } from './pause.js';
 import { firstSaid, normWord, syncAnchors, textTokens } from './sync.js';
 import { appendForExtend, renumberForSplit } from '../persistence/run-split.js';
@@ -129,14 +138,18 @@ import { clipShift, compose, finalCues, INSERT_VOICE_LEAD, TRANSITION_FRAMES, tr
 
 /** Segmento del final ya ubicado: frame de inicio en el final y, en los insertos, cuál es. */
 type FinalSegment = Segment & { finalStart: number; insert?: number; upload?: boolean };
-import { clipSegments, holdLastClip, paragraphStarts, planShots, planTimeline, segmentsFor, totalFramesFor, videoFrames, type Segment } from './timeline.js';
+import { CLIP_MIN_FRAMES, clipSegments, holdLastClip, holdLastFreeze, LEAD_FREEZE_FRAMES, paragraphStarts, planShots, planShotsFreeze, planTimeline, segmentsFor, totalFramesFor, videoFrames, type Segment } from './timeline.js';
 import { clipSound, segmentKey, segmentReady, segmentStatus, soundKey, soundWav, writeSegmentKey } from './segments.js';
 import { buildCues, toSrt, toVtt } from '../delivery/subtitles.js';
-import { clipLoudness, modelSoundGainDb, remuxSegmentSound, renderModelSound, renderSilence } from '../media/sound.js';
+import { clipLoudness, modelSoundGainDb, remuxSegmentSound, renderModelSound, renderModelSoundRetimed, renderSilence } from '../media/sound.js';
 
 const nn = (i: number) => String(i).padStart(2, '0');
 /** Prioridad de las correcciones de clips (ADR-091): la más alta de la cola, como el Estudio. */
 const URGENT_PRIORITY = 0;
+/** Hito 14 (ADR-189): el video usa el congelado entre transiciones (tiene valor; sin valor, la regla de antes). */
+const freezeRule = (rec: RunRecord) => rec.state.freezeSec != null;
+/** Versión de la medición de arranque y llegada guardada en segments/clipNN_timing.json (cambia si cambia el cálculo). */
+const TIMING_VERSION = 2;
 const SOUND_LABEL: Record<SoundMode, string> = { model: 'del modelo', synth: 'sintetizado', none: 'sin sonido' };
 
 @Injectable()
@@ -714,7 +727,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     const totalFrames = totalFramesFor(starts[starts.length - 1] + durs[durs.length - 1]);
     const words = rescaleWords(rec.words!, paras.map((p) => p.startSec), starts, ratio);
     const paragraphs = paras.map((p, i) => ({ ...p, startSec: starts[i], durationSec: durs[i] }));
-    const plan = planShots(words, rec.shots!, paragraphs, totalFrames, this.lead(rec));
+    const plan = this.planOf(rec, words, rec.shots!, paragraphs, totalFrames);
     if (plan.length !== rec.shots!.length) {
       await Promise.all(out.map((o) => rm(o.tmp, { force: true })));
       throw new Error(`A velocidad ${speedText(speed)} no caben todos los planos (${plan.length} de ${rec.shots!.length}); no se aplicó. Prueba una velocidad más lenta.`);
@@ -787,7 +800,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     const words = rec.words!;
     const sync = syncAnchors(words, rec.shots!);
     const shots = rec.shots!.map((sh, i) => ({ ...sh, anchorWordIndex: sync.anchors[i] }));
-    const plan = planShots(words, shots, s.paragraphs, s.totalFrames!, leadFramesFor(SYNC_RULE));
+    const plan = this.planOf(rec, words, shots, s.paragraphs, s.totalFrames!, leadFramesFor(SYNC_RULE));
     if (plan.length !== shots.length) throw new Error(`Con la sincronía nueva no caben todos los planos (${plan.length} de ${shots.length}); no se aplicó.`);
     const changed = plan.filter((p, i) => p.startFrame !== rec.plan![i]?.startFrame).length;
     rec.shots = shots;
@@ -970,7 +983,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     });
     const shots = rec.shots!.map((sh, i) => ({ ...sh, anchorWordIndex: i === 0 ? 0 : Math.min(words.length - 1, indexMap[sh.anchorWordIndex] ?? sh.anchorWordIndex) }));
     const paragraphs = paras.map((p, i) => ({ ...p, startSec: starts[i], durationSec: list[i].dur, version, spokenText: spoken[i] !== texts[i] ? spoken[i] : undefined }));
-    const plan = planShots(words, shots, paragraphs, totalFrames, this.lead(rec));
+    const plan = this.planOf(rec, words, shots, paragraphs, totalFrames);
     if (plan.length !== shots.length) throw new Error(`Con la locución v4 no caben todos los planos (${plan.length} de ${shots.length}); no se aplicó.`);
 
     const voiceWav = join(vdir, 'voz_completa.wav');
@@ -1174,10 +1187,39 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
   private clipPrompt(rec: RunRecord, clipIndex: number): string {
     const shots = rec.shots!;
     const start = clipIndex === 1 ? 'only the style background, no text yet' : shots[clipIndex - 2].keyframe.summary;
-    const base = clipVideoPrompt(rec.theme, clipIndex, shots[clipIndex - 1], start);
+    const base = clipVideoPrompt(rec.theme, clipIndex, shots[clipIndex - 1], start, this.clipTimingFor(rec, clipIndex));
     // Indicación del editor al regenerar el clip (ADR-033); sin nota el prompt es el de siempre (golden).
     const note = rec.state.clips.find((c) => c.index === clipIndex)?.note?.trim();
     return note ? `${base}\n\nADDITIONAL DIRECTION FROM THE EDITOR (apply it without breaking the rules above): ${note}` : base;
+  }
+
+  /**
+   * Con congelado (hito 14, ADR-190): la duración pedida, si es el último clip y el segundo del clip en que la voz
+   * empieza a decir cada texto nuevo de su fotograma (los que ya estaban en el fotograma anterior no se cuentan). Como
+   * se pide ~8 % más y MiniMax llega ~8 % antes, el segundo del clip es el del video desde su inicio. Sin congelado,
+   * nada: el prompt de siempre.
+   */
+  private clipTimingFor(rec: RunRecord, clipIndex: number): ClipPromptTiming | undefined {
+    const p = rec.plan?.[clipIndex - 1];
+    if (!freezeRule(rec) || !p?.seconds) return undefined;
+    const shots = rec.shots!;
+    const words = rec.words ?? [];
+    const startSec = p.startFrame / FPS;
+    const endSec = p.slotEndFrame / FPS;
+    const lo = Math.max(0, words.findIndex((w) => w.start >= startSec - 1));
+    let hi = words.length - 1;
+    while (hi > lo && words[hi].start > endSec) hi--;
+    const norm = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const before = new Set((clipIndex > 1 ? shots[clipIndex - 2].keyframe.texts : []).map(norm));
+    const texts = shots[clipIndex - 1].keyframe.texts
+      .filter((t) => !before.has(norm(t)))
+      .map((text) => {
+        const at = words.length ? firstSaid(words, text, lo, hi) : undefined;
+        return at === undefined ? undefined : { text, sec: Math.max(0, words[at].start - startSec) };
+      })
+      .filter((x): x is { text: string; sec: number } => !!x)
+      .sort((a, b) => a.sec - b.sec);
+    return { seconds: p.seconds, last: clipIndex === shots.length, texts };
   }
 
   /** Versiones de los fotogramas de inicio y fin de un clip. */
@@ -1256,7 +1298,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
         );
     }
     if (!rec.theme.usesMediaFrames) shots.forEach((sh) => (sh.keyframe.mediaFrames = []));
-    const plan = planShots(words, shots, s.paragraphs, s.totalFrames!, this.lead(rec));
+    const plan = this.planOf(rec, words, shots, s.paragraphs, s.totalFrames!);
     const kept = plan.map((pl) => shots[pl.shot]);
     if (kept.length < shots.length) this.store.log(rec, `Se descartaron ${shots.length - kept.length} PFC que no cabían en la línea de tiempo.`, 'warn');
     rec.storyboard = board;
@@ -1865,7 +1907,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
       }
       const shots = rec.shots!.map((sh, i) => ({ ...sh, anchorWordIndex: i === 0 ? 0 : Math.min(words.length - 1, indexMap[sh.anchorWordIndex] ?? sh.anchorWordIndex) }));
       const paragraphs = s.paragraphs.map((p) => ({ ...p, startSec: starts[p.index] }));
-      const plan = planShots(words, shots, paragraphs, totalFrames, this.lead(rec));
+      const plan = this.planOf(rec, words, shots, paragraphs, totalFrames);
       if (plan.length !== shots.length)
         throw new Error(
           `Con la nueva locución del párrafo ${index + 1} no caben todos los planos (${plan.length} de ${shots.length}); no se aplicó. Prueba otro texto o usa "Cambiar el texto".`,
@@ -1921,12 +1963,13 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     const c = s.clips.find((x) => x.index === index);
     if (!c) throw new Error(`No existe el clip ${nn(index)}.`);
     const slotSec = (c.slotEndFrame - c.startFrame) / FPS;
-    const base = { index, slotSec, minSec: SPLIT_MIN_FRAMES / FPS };
+    const splitMin = 2 * this.minClipFrames(rec);
+    const base = { index, slotSec, minSec: splitMin / FPS };
     const blocked = this.clipsBlocked(rec) ?? (this.insertJobs.get(rec)?.size ? 'Espera a que terminen los clips o insertos en marcha.' : undefined);
     if (blocked) return { ...base, available: false, reason: blocked };
     if (c.status !== 'ready') return { ...base, available: false, reason: 'El clip no está listo.' };
-    if (c.slotEndFrame - c.startFrame < SPLIT_MIN_FRAMES)
-      return { ...base, available: false, reason: `El tramo dura ${slotSec.toFixed(1)} s: para dos clips completos hacen falta ${(SPLIT_MIN_FRAMES / FPS).toFixed(1)} s.` };
+    if (c.slotEndFrame - c.startFrame < splitMin)
+      return { ...base, available: false, reason: `El tramo dura ${slotSec.toFixed(1)} s: para dos clips completos hacen falta ${(splitMin / FPS).toFixed(1)} s.` };
     const point = this.splitPointOf(rec, index);
     if (!point) return { ...base, available: false, reason: 'No hay una palabra en el tramo que deje los dos clips completos.' };
     const w = rec.words![point.wordIndex];
@@ -1950,7 +1993,18 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
 
   private splitPointOf(rec: RunRecord, index: number): SplitPoint | undefined {
     if (!rec.words?.length || !rec.shots?.length || !rec.state.totalFrames) return undefined;
-    return pickSplitPoint({ words: rec.words, shots: rec.shots, paragraphs: rec.state.paragraphs, totalFrames: rec.state.totalFrames, clip: index, leadFrames: this.lead(rec) });
+    const words = rec.words;
+    const totalFrames = rec.state.totalFrames;
+    return pickSplitPoint({
+      words,
+      shots: rec.shots,
+      paragraphs: rec.state.paragraphs,
+      totalFrames,
+      clip: index,
+      leadFrames: this.lead(rec),
+      plan: (shots) => this.planOf(rec, words, shots, rec.state.paragraphs, totalFrames),
+      minClipFrames: this.minClipFrames(rec),
+    });
   }
 
   /**
@@ -2014,7 +2068,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     await renumberForSplit(this.db, s.id, index, { shots: newShots, keyframeLabel: `K${nn(index)} · ${mid.pfc}`, keyframeTexts: mid.keyframe.texts, newClipTitle: second.title });
     await this.store.reload(rec);
     const st = rec.state;
-    const plan = planShots(rec.words!, rec.shots!, st.paragraphs, st.totalFrames!, this.lead(rec));
+    const plan = this.planOf(rec, rec.words!, rec.shots!, st.paragraphs, st.totalFrames!);
     if (plan.length !== rec.shots!.length) throw new Error(`Tras dividir, el plan tiene ${plan.length} de ${rec.shots!.length} planos.`);
     rec.plan = plan;
     this.store.update(rec, (x) => {
@@ -2081,11 +2135,11 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     if (said.length) {
       const at = Math.min(...said);
       const trial = [...shots.slice(0, index), { ...added, anchorWordIndex: at }, ...shots.slice(index)];
-      const p = planShots(words, trial, rec.state.paragraphs, rec.state.totalFrames!, this.lead(rec));
+      const p = this.planOf(rec, words, trial, rec.state.paragraphs, rec.state.totalFrames!);
       const ok =
         p.length === trial.length &&
-        p[index - 1].slotEndFrame - p[index - 1].startFrame >= CLIP_FRAMES &&
-        (!next || (p[index].slotEndFrame - p[index].startFrame >= CLIP_FRAMES && p[index + 1].startFrame === rec.plan![index].startFrame));
+        p[index - 1].slotEndFrame - p[index - 1].startFrame >= this.minClipFrames(rec) &&
+        (!next || (p[index].slotEndFrame - p[index].startFrame >= this.minClipFrames(rec) && p[index + 1].startFrame === rec.plan![index].startFrame));
       if (ok) added.anchorWordIndex = at;
     }
     const newShots = [...shots.slice(0, index), added, ...shots.slice(index)];
@@ -2100,7 +2154,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     else await appendForExtend(this.db, rec.state.id, index, { ...row, newClipTitle: added.title });
     await this.store.reload(rec);
     const st = rec.state;
-    const plan = planShots(rec.words!, rec.shots!, st.paragraphs, st.totalFrames!, this.lead(rec));
+    const plan = this.planOf(rec, rec.words!, rec.shots!, st.paragraphs, st.totalFrames!);
     if (plan.length !== rec.shots!.length) throw new Error(`Tras dividir, el plan tiene ${plan.length} de ${rec.shots!.length} planos.`);
     rec.plan = plan;
     this.store.update(rec, (x) => {
@@ -2271,7 +2325,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     // Mismos planos (el texto no cambia, así que las anclas son las mismas palabras); nuevo plan.
     const totalFrames = totalFramesFor(endSec);
     const paragraphs = paras.map((p, i) => ({ ...p, startSec: parts[i].startSec }));
-    const plan = planShots(words, rec.shots!, paragraphs, totalFrames, this.lead(rec));
+    const plan = this.planOf(rec, words, rec.shots!, paragraphs, totalFrames);
     if (plan.length !== rec.shots!.length)
       throw new Error(`Con esta locución no caben todos los planos (${plan.length} de ${rec.shots!.length}); no se aplicó.`);
     const voiceWav = join(vdir, 'voz_completa.wav');
@@ -2307,7 +2361,111 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
 
   /** Frames de adelanto del clip según la regla de sincronía del video (T5, ADR-181). */
   private lead(rec: RunRecord): number {
-    return leadFramesFor(rec.state.syncRule);
+    return freezeRule(rec) ? LEAD_FREEZE_FRAMES : leadFramesFor(rec.state.syncRule);
+  }
+
+  /**
+   * Plan de la línea de tiempo del video (hito 14, ADR-189): con congelado entre transiciones (el video tiene valor),
+   * cada clip dura su tramo menos su congelado; sin valor, la regla de antes (clips de 5 s, `planShots`). `lead`: el
+   * adelanto de la regla de antes (por defecto, el de su sincronía).
+   */
+  private planOf(rec: RunRecord, words: TimedWord[], shots: Shot[], paragraphs: { startSec: number }[], totalFrames: number, lead?: number) {
+    const s = rec.state;
+    if (!freezeRule(rec)) return planShots(words, shots, paragraphs, totalFrames, lead ?? this.lead(rec));
+    return planShotsFreeze(words, shots, totalFrames, (shot) => (s.clips[shot]?.freezeSec ?? s.freezeSec ?? 0) * FPS);
+  }
+
+  /**
+   * Opciones del congelado (hito 14, T5, ADR-191) para las barras y el aviso de gasto: con cada valor de 0 al máximo, el
+   * plan que saldría (el mismo de T3) y, por clip, los segundos que se pedirían, el congelado que de verdad queda y si
+   * habría que generarlo (otra duración que la de su versión vigente). Del video: cambia el del video (los clips con
+   * valor propio lo conservan); de un clip: solo el de ese clip. Un video de la regla de antes se calcula como si pasara
+   * a la nueva (T7).
+   */
+  freezeOptions(rec: RunRecord, clipIndex?: number): FreezeOptions {
+    const s = rec.state;
+    if (!rec.words?.length || !rec.shots?.length || !s.totalFrames) throw new Error('El video todavía no tiene su plan (falta el storyboard o la locución).');
+    if (clipIndex !== undefined && !s.clips.some((c) => c.index === clipIndex)) throw new Error(`No existe el clip ${nn(clipIndex)}.`);
+    return freezeOptionsFor({ words: rec.words, shots: rec.shots, totalFrames: s.totalFrames, videoFreeze: s.freezeSec ?? null, clips: s.clips }, clipIndex);
+  }
+
+  /**
+   * Cambiar el congelado (hito 14, ADR-192): del video (`clip` ausente) o de un clip (`sec` null = vuelve a heredar el
+   * del video). En la revisión de fotogramas, sin clips todavía, es gratis: solo se rehace el plan (los prompts de los
+   * clips se escriben al aprobar). Un clip con valor en un video de la regla de antes lo pasa a la regla nueva con 2 s.
+   * En un video terminado (T7, ADR-193): se rehace el plan, se regeneran (en la cola, con prioridad, ADR-091) solo los
+   * clips que cambian de duración y los demás solo ajustan su velocidad; después se vuelve a unir el final (el anterior
+   * se conserva). Un video de la regla de antes pasa a la nueva: sus clips de 5 s que siguen pidiendo 5 s no se rehacen.
+   */
+  setFreeze(rec: RunRecord, o: { sec: number | null; clip?: number }) {
+    const s = rec.state;
+    if (rec.busy) throw new Error('Está trabajando: espera a que termine.');
+    const done = s.status === 'done' && rec.approved && !!s.finalUrl;
+    const review = s.status === 'awaiting_approval' && !rec.approved && s.clips.every((c) => c.status === 'pending');
+    if (!done && !review) throw new Error('El congelado se cambia en la revisión de fotogramas (antes de generar los clips) o con el video terminado.');
+    if (done) {
+      const why = this.clipsBlocked(rec) ?? (this.insertJobs.get(rec)?.size ? 'Espera a que terminen los clips o insertos en marcha.' : undefined);
+      if (why) throw new Error(why);
+      if (s.keyframes.some((k) => k.previous || k.activity)) throw new Error('Hay propuestas de fotograma sin aplicar: aplícalas o descártalas antes.');
+    }
+    if (!rec.words?.length || !rec.shots?.length || !s.totalFrames) throw new Error('Faltan los tiempos o el plan.');
+    const c = o.clip !== undefined ? s.clips.find((x) => x.index === o.clip) : undefined;
+    if (o.clip !== undefined && !c) throw new Error(`No existe el clip ${nn(o.clip)}.`);
+    if (!c && o.sec === null) throw new Error('Elige los segundos del congelado.');
+    const before = { video: s.freezeSec, clip: c?.freezeSec };
+    const video = !c ? clampFreeze(o.sec!) : (s.freezeSec ?? FREEZE_DEFAULT_SEC);
+    if (c && o.sec !== null) {
+      const max = this.freezeOptions(rec, c.index).max;
+      if (o.sec > max) throw new Error(`El tramo de clip${nn(c.index)} da para ${max} s de congelado como máximo.`);
+    }
+    this.store.update(rec, (st) => {
+      st.freezeSec = video;
+      if (c) c.freezeSec = o.sec ?? undefined;
+    });
+    const plan = this.planOf(rec, rec.words, rec.shots, s.paragraphs, s.totalFrames);
+    if (plan.length !== rec.shots.length) {
+      this.store.update(rec, (st) => {
+        st.freezeSec = before.video;
+        if (c) c.freezeSec = before.clip;
+      });
+      throw new Error(`Con ese congelado no caben todos los planos (${plan.length} de ${rec.shots.length}); no se aplicó.`);
+    }
+    rec.plan = plan;
+    this.store.update(rec, (st) => st.clips.forEach((x, i) => ((x.startFrame = plan[i].startFrame), (x.slotEndFrame = plan[i].slotEndFrame))));
+    void this.savePrompt(rec, 'plan.json', JSON.stringify(plan.map((pl, i) => ({ clip: `clip${nn(i + 1)}`, pfc: rec.shots![i].pfc, layout: rec.shots![i].keyframe.layout, ...pl })), null, 2));
+    const secs = plan.map((p) => p.seconds ?? 5);
+    const what = c ? `de clip${nn(c.index)}: ${o.sec === null ? `el del video (${video} s)` : `${o.sec} s`}` : `del video: ${video} s`;
+    if (!done) {
+      this.store.log(rec, `Congelado ${what} (sin costo: aún no hay clips). Clips de ${secs.join(', ')} s (${secs.reduce((a, b) => a + b, 0)} s en total).`);
+      return;
+    }
+    // Video terminado (T7): solo los clips que cambian de duración se regeneran; los demás ajustan su velocidad en el post.
+    const changed = s.clips.filter((x, i) => (x.seconds ?? CLIP_LEGACY_SEC) !== secs[i]);
+    this.store.log(
+      rec,
+      `Congelado ${what}${before.video == null ? ' (el video pasa de la regla de antes al congelado entre transiciones)' : ''}. ` +
+        (changed.length
+          ? `Se regeneran ${changed.map((x) => `clip${nn(x.index)} (${x.seconds ?? CLIP_LEGACY_SEC} → ${secs[x.index - 1]} s)`).join(', ')}; los demás solo ajustan su velocidad. El final anterior se conserva.`
+          : 'Ningún clip cambia de duración: solo se ajusta su velocidad y se vuelve a unir el final (sin costo).'),
+    );
+    if (!changed.length) {
+      this.guard(rec, async () => {
+        this.step(rec, 'post', 'Congelado cambiado: se rehacen el post y el render (sin regenerar clips)…');
+        await this.post(rec);
+      });
+      return;
+    }
+    this.urgent.add(rec);
+    for (const x of changed) {
+      const prev = { version: x.version, url: x.url, deliveredFrames: x.deliveredFrames, builtWith: x.builtWith, note: x.note, ssimStart: x.ssimStart, ssimEnd: x.ssimEnd, seconds: x.seconds };
+      this.bumpClip(rec, x);
+      this.kickClip(rec, x, prev);
+    }
+  }
+
+  /** Clip más corto que vale como «clip completo» (dividir en dos): 124 f en la regla de antes, 4 s con congelado. */
+  private minClipFrames(rec: RunRecord) {
+    return freezeRule(rec) ? CLIP_MIN_FRAMES : CLIP_FRAMES;
   }
 
   /** En MCP (Higgsfield, sin tiempos por carácter) la locución solo se puede pedir por párrafo. */
@@ -2389,7 +2547,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     }
     const shots = rec.shots!.map((sh, i) => ({ ...sh, anchorWordIndex: i === 0 ? 0 : Math.min(words.length - 1, indexMap[sh.anchorWordIndex] ?? sh.anchorWordIndex) }));
     const paragraphs = paras.map((p, i) => ({ ...p, startSec: r.parts[i].startSec }));
-    const plan = planShots(words, shots, paragraphs, totalFrames, this.lead(rec));
+    const plan = this.planOf(rec, words, shots, paragraphs, totalFrames);
     if (plan.length !== shots.length)
       throw new Error(`Con la nueva locución no caben todos los planos (${plan.length} de ${shots.length}); no se aplicó. Prueba otro texto o usa "Cambiar el texto".`);
 
@@ -2472,7 +2630,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
     const last = p.paragraphs[p.paragraphs.length - 1];
     const totalFrames = totalFramesFor(last.startSec + last.durationSec);
     const shots = rec.shots!;
-    const plan = planShots(p.words, shots, p.paragraphs, totalFrames, this.lead(rec));
+    const plan = this.planOf(rec, p.words, shots, p.paragraphs, totalFrames);
     if (plan.length !== shots.length) throw new Error(`Con esa pausa no caben todos los planos (${plan.length} de ${shots.length}); no se aplicó.`);
 
     // El audio del párrafo (para que «Rehacer audio» por párrafo y el armado de la locución lo conserven) y la
@@ -3290,9 +3448,14 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
   }
 
   private clipRequest(rec: RunRecord, c: ClipState) {
+    // Hito 14 (ADR-189): con congelado, cada clip se pide con su duración (la de una tarea ya enviada no cambia).
+    const planned = freezeRule(rec) ? rec.plan?.[c.index - 1]?.seconds : undefined;
+    const seconds = c.taskId && c.seconds ? c.seconds : planned;
+    if (seconds !== c.seconds) this.store.update(rec, () => (c.seconds = seconds));
     return {
       key: String(c.index),
       prompt: c.prompt,
+      seconds,
       start: rec.keyAssets.get(c.index - 1)!,
       end: rec.keyAssets.get(c.index)!,
       outPath: join(rec.dir, 'clips', `clip${nn(c.index)}_ia_v${c.version}.mp4`),
@@ -3342,6 +3505,7 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
   }
 
   private async postClipInner(rec: RunRecord, i: number, raw: string) {
+    if (rec.plan?.[i]?.anim !== undefined) return this.postClipFreeze(rec, i, raw);
     const s = rec.state;
     const c = s.clips[i];
     const dir = join(rec.dir, 'segments');
@@ -3403,25 +3567,134 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
   }
 
   /**
+   * Arranque y llegada de un clip en bruto (ADR-189), guardados junto a sus segmentos para no volver a medirlos.
+   */
+  private async timingOf(dir: string, c: ClipState, raw: string): Promise<ClipTiming> {
+    const file = join(dir, `clip${nn(c.index)}_timing.json`);
+    const rawName = raw.split('/').pop()!;
+    try {
+      const saved = JSON.parse(await readFile(file, 'utf8')) as ClipTiming & { raw: string; v?: number };
+      if (saved.raw === rawName && saved.v === TIMING_VERSION) return saved;
+    } catch {
+      // sin medir todavía
+    }
+    const t = await clipTiming(raw);
+    await mkdir(dir, { recursive: true });
+    await writeFile(file, JSON.stringify({ raw: rawName, v: TIMING_VERSION, ...t }));
+    return t;
+  }
+
+  /**
+   * Post de un clip con congelado entre transiciones (hito 14, ADR-189; probado fuera de la app en ADR-187): se corta
+   * desde que el clip arranca hasta que llega a su fotograma final y se ajusta la velocidad (video y sonido) para que
+   * ocupe justo su animación en el plan; después, el congelado con el cuadro de llegada. El último clip va a velocidad
+   * normal: el cierre se fija con lo que dura de verdad (más END_HOLD, ADR-157).
+   */
+  private async postClipFreeze(rec: RunRecord, i: number, raw: string) {
+    const s = rec.state;
+    const c = s.clips[i];
+    const dir = join(rec.dir, 'segments');
+    if (!existsSync(raw)) throw new Error(`Falta el clip${nn(c.index)} en bruto: regénéralo.`);
+    const t = await this.timingOf(dir, c, raw);
+    if (c.deliveredFrames !== t.frames) this.store.update(rec, () => (c.deliveredFrames = t.frames));
+    // Un clip que casi no se mueve (menos de 1 s entre que arranca y llega: fotogramas casi iguales) se usa entero; si
+    // no, se estiraría un solo cuadro.
+    const still = t.arrival - t.departure + 1 < FPS;
+    const from = still ? 0 : t.departure;
+    const kept = still ? t.frames : t.arrival - t.departure + 1;
+    const arrival = from + kept - 1;
+    if (i === s.clips.length - 1 && i === rec.plan!.length - 1) {
+      const held = holdLastFreeze(rec.plan!, s.totalFrames ?? 0, kept);
+      if (held !== rec.plan) {
+        rec.plan = held;
+        const end = held[held.length - 1].slotEndFrame;
+        this.store.update(rec, () => (c.slotEndFrame = end));
+      }
+    }
+    const p = rec.plan![i];
+    const [clipSeg, freezeSeg] = clipSegments(rec.plan!, i, t.frames);
+    const frames = clipSeg.endFrame - clipSeg.startFrame;
+    const speed = kept / frames;
+    const cut = `${raw.split('/').pop()!}@${from}+${kept}`;
+    const work: Promise<void>[] = [];
+    const mode = clipSound(s, c);
+    const clipKey = segmentKey(clipSeg, cut, `${soundKey(mode, s.soundGainDb ?? 0)}@${from}+${kept}`);
+    const status = await segmentStatus(dir, clipSeg, clipKey);
+    const fmt = (x: number) => x.toFixed(2).replace('.', ',');
+    const timing = still
+      ? `casi no se mueve: se usa entero (${fmt(t.frames / FPS)} s) · velocidad ×${fmt(speed)}`
+      : `arranca en ${fmt(from / FPS)} s, llega en ${fmt((t.arrival + 1) / FPS)} s de ${fmt(t.frames / FPS)} s · velocidad ×${fmt(speed)}`;
+    if (status !== 'ready') {
+      work.push(
+        this.queue.runScoped('ffmpeg', 'post', clipSeg.name, async () => {
+          const out = join(dir, `${clipSeg.name}.mp4`);
+          const label = await this.renderClipSound(rec, c, mode, raw, frames, soundWav(dir, clipSeg), { from, kept });
+          if (status === 'sound') {
+            const tmp = join(dir, `${clipSeg.name}.tmp.mp4`);
+            await remuxSegmentSound(out, soundWav(dir, clipSeg), frames, FPS, tmp);
+            await rename(tmp, out);
+            await writeSegmentKey(dir, clipSeg, clipKey);
+            this.store.log(rec, `${clipSeg.name}: sonido cambiado · ${label}`);
+            return;
+          }
+          await encodeRetimedSegment(raw, from, kept, frames, out, soundWav(dir, clipSeg));
+          await writeSegmentKey(dir, clipSeg, clipKey);
+          const odd = speed < 0.8 || speed > 1.25;
+          this.store.log(
+            rec,
+            `${clipSeg.name}: ${frames} f (${p.seconds ?? c.seconds ?? 5} s pedidos; ${timing}) · ${label}${odd ? ' · la velocidad cambió mucho: conviene regenerarlo' : ''}`,
+            odd ? 'warn' : 'info',
+          );
+          const [a, b] = await Promise.all([
+            ssimAgainst(out, 0, rec.keyAssets.get(c.index - 1)!.path),
+            ssimAgainst(out, 'last', rec.keyAssets.get(c.index)!.path),
+          ]);
+          this.store.update(rec, () => ((c.ssimStart = a), (c.ssimEnd = b)));
+        }),
+      );
+    }
+    if (freezeSeg) {
+      const freezeKey = segmentKey(freezeSeg, cut, '', clipSeg, arrival);
+      if (!(await segmentReady(dir, freezeSeg, freezeKey))) {
+        work.push(
+          this.queue.runScoped('ffmpeg', 'post', freezeSeg.name, async () => {
+            // El congelado repite el cuadro en que el clip llega a su fotograma final, tomado del clip en bruto.
+            const n = freezeSeg.endFrame - freezeSeg.startFrame;
+            const png = join(dir, `${freezeSeg.name}_frame.png`);
+            await clipFrame(raw, arrival, png);
+            await encodeFreeze(png, n, join(dir, `${freezeSeg.name}.mp4`));
+            await writeSegmentKey(dir, freezeSeg, freezeKey);
+            this.store.log(rec, `${freezeSeg.name}: congelado de ${n} f`);
+          }),
+        );
+      }
+    }
+    await Promise.all(work);
+  }
+
+  /**
    * WAV del sonido de un clip (hito 6, ADR-059) y una etiqueta para el registro:
    * - del modelo: el audio nativo de MiniMax normalizado a MODEL_SOUND_LUFS (± el ajuste del video), con
    *   limitador y fundidos; si el clip no trae sonido, silencio;
    * - sintetizado: los SFX de siempre (ADR-006), colocados en los picos de movimiento;
    * - sin sonido: silencio.
    */
-  private async renderClipSound(rec: RunRecord, c: ClipState, mode: SoundMode, raw: string, frames: number, wav: string): Promise<string> {
+  private async renderClipSound(rec: RunRecord, c: ClipState, mode: SoundMode, raw: string, frames: number, wav: string, cut?: { from: number; kept: number }): Promise<string> {
     const dur = frames / FPS;
     if (mode === 'synth') {
-      const curve = (await motionCurve(raw)).slice(0, frames);
+      // Con la velocidad ajustada (ADR-189), la curva de movimiento del tramo usado, llevada a la duración del segmento.
+      const full = await motionCurve(raw);
+      const curve = cut ? Array.from({ length: frames }, (_, k) => full[cut.from + Math.min(cut.kept - 1, Math.floor((k * cut.kept) / frames))] ?? 0) : full.slice(0, frames);
       const log = await renderSfx(planSfx(motionPeaks(curve), dur, rec.theme.sfx), dur, wav, 7 + c.index);
       return `SFX ${log.join(' ')}`;
     }
     if (mode === 'model') {
-      const lufs = await clipLoudness(raw, dur);
+      const lufs = await clipLoudness(raw, cut ? (cut.from + cut.kept) / FPS : dur);
       this.store.update(rec, () => (c.soundLufs = lufs));
       if (lufs !== null) {
         const gain = modelSoundGainDb(lufs, env.MODEL_SOUND_LUFS, env.MODEL_SOUND_MAX_GAIN_DB, rec.state.soundGainDb ?? 0);
-        await renderModelSound(raw, dur, gain, wav);
+        if (cut) await renderModelSoundRetimed(raw, cut.from / FPS, cut.kept / FPS, dur, gain, wav);
+        else await renderModelSound(raw, dur, gain, wav);
         return `sonido del modelo ${lufs} LUFS → ${gain > 0 ? '+' : ''}${gain} dB`;
       }
       await renderSilence(dur, wav);
@@ -3476,7 +3749,8 @@ export class PipelineService implements OnApplicationBootstrap, BeforeApplicatio
    */
   private holdEnd(rec: RunRecord) {
     const s = rec.state;
-    if (!rec.plan?.length) return;
+    // Con congelado (ADR-189) el cierre lo fija el post del último clip, con lo que de verdad dura su animación.
+    if (!rec.plan?.length || freezeRule(rec)) return;
     const last = s.clips[s.clips.length - 1];
     const held = holdLastClip(rec.plan, s.totalFrames ?? 0, last?.deliveredFrames ?? undefined);
     if (held === rec.plan) return;

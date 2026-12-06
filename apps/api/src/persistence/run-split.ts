@@ -44,12 +44,12 @@ export async function renumberForSplit(
       const old = await tx.clip.findUniqueOrThrow({ where: { generationId_index: { generationId: id, index: clip } } });
       await tx.clip.update({
         where: { id: old.id },
-        data: { version: old.version + 1, status: 'pending', taskId: null, note: null, error: null, startKeyVersion: null, endKeyVersion: null, deliveredFrames: null, ssimStart: null, ssimEnd: null },
+        data: { version: old.version + 1, status: 'pending', taskId: null, note: null, error: null, startKeyVersion: null, endKeyVersion: null, deliveredFrames: null, ssimStart: null, ssimEnd: null, seconds: null },
       });
       // Fotograma intermedio (versión 0: la primera imagen será la v1) y clip nuevo (del intermedio al final).
       await tx.keyframe.create({ data: { generationId: id, index: clip, label: o.keyframeLabel, texts: o.keyframeTexts, prompt: '', status: 'pending', version: 0 } });
       await tx.clip.create({
-        data: { generationId: id, index: clip + 1, title: o.newClipTitle, startFrame: old.startFrame, slotEndFrame: old.slotEndFrame, prompt: '', status: 'pending', version: 1, soundMode: old.soundMode },
+        data: { generationId: id, index: clip + 1, title: o.newClipTitle, startFrame: old.startFrame, slotEndFrame: old.slotEndFrame, prompt: '', status: 'pending', version: 1, soundMode: old.soundMode, freezeSec: old.freezeSec },
       });
 
       // Prompts guardados (nombres con Knn / clipNN): en dos tiempos por el índice único (generationId, name).
@@ -109,7 +109,7 @@ export async function appendForExtend(
     const last = await tx.clip.findUniqueOrThrow({ where: { generationId_index: { generationId: id, index: clip } } });
     await tx.keyframe.create({ data: { generationId: id, index: clip + 1, label: o.keyframeLabel, texts: o.keyframeTexts, prompt: '', status: 'pending', version: 0 } });
     await tx.clip.create({
-      data: { generationId: id, index: clip + 1, title: o.newClipTitle, startFrame: last.startFrame, slotEndFrame: last.slotEndFrame, prompt: '', status: 'pending', version: 1, soundMode: last.soundMode },
+      data: { generationId: id, index: clip + 1, title: o.newClipTitle, startFrame: last.startFrame, slotEndFrame: last.slotEndFrame, prompt: '', status: 'pending', version: 1, soundMode: last.soundMode, freezeSec: last.freezeSec },
     });
     const g = await tx.generation.findUniqueOrThrow({ where: { id }, select: { delivery: true, inserts: true } });
     const d = { ...((g.delivery ?? {}) as { clipCorners?: Record<string, string> }) };

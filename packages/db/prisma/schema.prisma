@@ -188,6 +188,9 @@ model Project {
   /// Velocidad de la narración de los videos nuevos (T2, ADR-178): 0,70–1,15; nulo = 1 (los proyectos nuevos y los
   /// anteriores; ADR-180 quitó el 0,85 por defecto).
   voiceSpeed  Float?
+  /// Congelado entre transiciones de los videos nuevos (hito 14, ADR-188): segundos enteros de 0 a 6 (0 = video continuo).
+  /// 4 por defecto (ADR-194), también en los proyectos anteriores: solo rige en sus videos nuevos.
+  freezeSec   Int       @default(4)
 
   owner       User           @relation(fields: [ownerId], references: [id])
   generations Generation[]
@@ -314,6 +317,9 @@ model Generation {
   voiceSpeed       Float?
   /// Regla de sincronía de los planos (T5): 'v2' = palabra clave + 0,5 s; nulo = la de antes (1 s antes).
   syncRule         String?
+  /// Congelado entre transiciones (hito 14, ADR-188): lo copia del proyecto al crearse (0 = continuo). Nulo = la regla de
+  /// antes del hito 14 (clips de 5 s y congelado variable): así quedan los videos anteriores hasta que se les cambie.
+  freezeSec        Int?
   /// Ajuste fino de la entrega de este video (hito 6, ADR-065): { settings?: ajustes del logo, posterSec? }.
   delivery         Json?
   /// Clips insertados o subidos fuera de la locución (hito 6, ADR-073): InsertState[].
@@ -443,6 +449,10 @@ model Clip {
   soundMode       String?
   /// Sonoridad (LUFS) del audio nativo del clip antes de normalizar; nulo = sin medir o sin sonido.
   soundLufs       Float?
+  /// Congelado de este clip (hito 14, ADR-188): nulo = el del video.
+  freezeSec       Int?
+  /// Duración pedida al modelo en la versión vigente (s, enteros de 4 a 15); nulo = 5 (la regla de antes).
+  seconds         Int?
   updatedAt       DateTime    @updatedAt
 
   generation Generation    @relation(fields: [generationId], references: [id], onDelete: Cascade)
@@ -459,6 +469,8 @@ model ClipVersion {
   path      String?
   prompt    String
   remoteRef String?
+  /// Duración pedida al modelo en esta versión (hito 14, ADR-188); nulo = 5.
+  seconds   Int?
   createdAt DateTime @default(now())
 
   clip Clip @relation(fields: [clipId], references: [id], onDelete: Cascade)

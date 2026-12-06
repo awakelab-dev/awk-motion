@@ -67,6 +67,8 @@ export interface VideoRequest {
   resumeTaskId?: string;
   /** Se llama en cuanto el proveedor acepta la tarea, antes de esperar el resultado (para guardarla). */
   onSubmitted?: (taskId: string) => void | Promise<void>;
+  /** Hito 14 (ADR-189): duración pedida (s, enteros de 4 a 15); sin el campo, la del proveedor (CLIP_SECONDS). */
+  seconds?: number;
 }
 
 export interface VideoResult {

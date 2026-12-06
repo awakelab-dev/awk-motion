@@ -103,7 +103,7 @@ export function instrument(p: Providers, info: InstrumentInfo): Providers {
         if (!req || seen.has(r.key)) return;
         seen.add(r.key);
         recordJob(
-          job('video', info.video, c, stem(req.outPath), t0, { externalId: r.jobId, usage: { promptChars: req.prompt.length, ...(r.usage ?? {}) }, error: r.path ? undefined : (r.error ?? 'sin resultado') }),
+          job('video', info.video, c, stem(req.outPath), t0, { externalId: r.jobId, usage: { promptChars: req.prompt.length, ...(req.seconds ? { requestedSeconds: req.seconds } : {}), ...(r.usage ?? {}) }, error: r.path ? undefined : (r.error ?? 'sin resultado') }),
         );
       };
       const out = await p.video.generate(requests, async (r) => {

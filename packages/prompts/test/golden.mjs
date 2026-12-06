@@ -30,6 +30,14 @@ for (const id of ['dark', 'light', 'pastel']) {
     intro: P.introImagePrompt(T(id), b.intro.scene),
     keyframes: b.shots.map((s) => P.keyframeImagePrompt(T(id), s)),
     clips: b.shots.map((s, i) => P.clipVideoPrompt(T(id), i + 1, s, i ? b.shots[i - 1].keyframe.summary : 'intro')),
+    // Hito 14 (ADR-190): los mismos clips con congelado entre transiciones (duración, movimiento continuo, TEXT TIMING y capas).
+    clipsFreeze: b.shots.map((s, i) =>
+      P.clipVideoPrompt(T(id), i + 1, s, i ? b.shots[i - 1].keyframe.summary : 'intro', {
+        seconds: 6 + (i % 4),
+        last: i === b.shots.length - 1,
+        texts: s.keyframe.texts.slice(0, 2).map((text, j) => ({ text, sec: j === 0 ? 0.3 : 2.4 + i * 0.5 })),
+      }),
+    ),
     themeInfo: (S.BASE_THEMES ?? S.THEMES)[id].info,
     sfx: (S.BASE_THEMES ?? S.THEMES)[id].sfx,
   };

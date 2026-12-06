@@ -144,6 +144,8 @@ export class DuplicateService {
         voiceModel: p.voiceModel,
         voiceSeed: p.voiceSeed,
         voiceSpeed: p.voiceSpeed,
+        // Congelado entre transiciones de los videos nuevos (hito 14, ADR-188).
+        freezeSec: p.freezeSec,
         // Logo y ajustes, sin el link del proyecto (T6): el duplicado no se comparte solo.
         delivery: deliveryForCopy(p.delivery),
       },
@@ -237,6 +239,7 @@ export class DuplicateService {
               voiceSeed: g.voiceSeed,
               voiceSpeed: g.voiceSpeed,
               syncRule: g.syncRule,
+              freezeSec: g.freezeSec,
               delivery: deliveryForCopy(r(g.delivery)),
               inserts: j(g.inserts, id, newId),
               script: j(g.script, id, newId),
@@ -288,7 +291,9 @@ export class DuplicateService {
                 taskId: c.taskId,
                 soundMode: c.soundMode,
                 soundLufs: c.soundLufs,
-                versions: { create: c.versions.map((v) => ({ version: v.version, path: v.path, prompt: v.prompt, remoteRef: v.remoteRef, createdAt: v.createdAt })) },
+                freezeSec: c.freezeSec,
+                seconds: c.seconds,
+                versions: { create: c.versions.map((v) => ({ version: v.version, path: v.path, prompt: v.prompt, remoteRef: v.remoteRef, seconds: v.seconds, createdAt: v.createdAt })) },
               },
             });
           if (g.prompts.length)

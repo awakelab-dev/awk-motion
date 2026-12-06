@@ -46,7 +46,8 @@ export function miniMaxCost(p: { perSecond?: number; fixedClipUsd?: number; seco
   if (p.fixedClipUsd !== undefined) return p.fixedClipUsd;
   if (p.perSecond === undefined) return undefined;
   const { perSecond } = p;
-  return (u: Usage) => (u.output_seconds !== undefined ? n(u.output_seconds) : p.seconds) * perSecond;
+  // Sin el uso facturado, la duración pedida (hito 14, ADR-189) o la del .env.
+  return (u: Usage) => (u.output_seconds !== undefined ? n(u.output_seconds) : u.requestedSeconds !== undefined ? n(u.requestedSeconds) : p.seconds) * perSecond;
 }
 
 /**

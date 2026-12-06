@@ -139,6 +139,11 @@ export const EnvSchema = z
     IMAGE_CONCURRENCY: z.coerce.number().default(6),
 
     CLIP_SECONDS: z.coerce.number().int().min(4).max(15).default(5),
+    /**
+     * Hito 14 (ADR-189): fuerza la regla del congelado en los videos nuevos ('on') o la apaga ('off'); sin la variable,
+     * la del código (`FREEZE_RULE_ACTIVE`). Sirve para probar en el Mac (en mock) antes de encenderla para todos.
+     */
+    FREEZE_RULE: z.enum(['on', 'off']).optional(),
 
     // Precios para el costo de cada trabajo (GenerationJob). Opcionales: sin precio, el costo queda vacío.
     /** USD por crédito de Higgsfield (para comparar MCP con API). */

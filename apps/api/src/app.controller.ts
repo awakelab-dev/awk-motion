@@ -7,6 +7,7 @@ import { HIGGSFIELD } from './providers/providers.module.js';
 import type { HiggsfieldClient } from './providers/mcp/higgsfield-client.js';
 import { PROVIDERS, type Providers } from './providers/ports.js';
 import { ThemeStore } from './themes/theme-store.js';
+import { freezeRuleOn } from './freeze/project-freeze.js';
 
 @Controller()
 export class AppController {
@@ -25,7 +26,7 @@ export class AppController {
       await this.hf.connect().catch(() => undefined);
       higgsfield = this.hf.status();
     }
-    return { mode: this.providers.mode, themes: this.themes.composerList(user.id), defaultVoiceId: this.providers.defaultVoiceId(), higgsfield };
+    return { mode: this.providers.mode, themes: this.themes.composerList(user.id), defaultVoiceId: this.providers.defaultVoiceId(), higgsfield, freezeRule: freezeRuleOn() && this.providers.mode !== 'mcp' };
   }
 
   @Get('voices')

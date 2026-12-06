@@ -1,6 +1,6 @@
 import { AlertTriangle, Coins } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
-import type { CostUnit, CostUnits } from '@wilox/shared';
+import { animFramesFor, plannedClipSeconds, secondsFor, type CostUnit, type CostUnits, type RunState } from '@wilox/shared';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { api } from '@/lib/api';
@@ -17,6 +17,8 @@ import { api } from '@/lib/api';
 export interface SpendWork {
   images?: number;
   clips?: number;
+  /** Hito 14 (ADR-191): segundos de clip pedidos al modelo (videos con congelado: se cobra por segundo). */
+  clipSeconds?: number;
   /** Caracteres de locución. */
   ttsChars?: number;
   /** Caracteres de locución con la voz v4 (hito 13a: otra tarifa por carácter). */
@@ -61,6 +63,7 @@ export function estimate(u: CostUnits, w: SpendWork): { text?: string; missing: 
   };
   add(u.image, w.images, 'imágenes');
   add(u.clip, w.clips, 'clips');
+  add(u.clipSecond, w.clipSeconds, 'clips');
   add(u.tts1k, w.ttsChars ? w.ttsChars / 1000 : 0, 'locución');
   add(u.tts1kV4, w.ttsV4Chars ? w.ttsV4Chars / 1000 : 0, 'locución v4');
   add(u.llm, w.llm, 'Opus');
@@ -169,3 +172,18 @@ export function SpendConfirmHost() {
 /** Palabras de un texto (para estimar clips antes del storyboard: ≈ 20 palabras por clip, medido en el hito 6). */
 export const words = (t: string) => t.split(/\s+/).filter((x) => /[\p{L}\p{N}]/u.test(x)).length;
 export const clipsFor = (t: string) => Math.max(1, Math.round(words(t) / 20));
+
+/**
+ * Trabajo de video para generar los clips `indices` de un video (1 = el primero; sin la lista, todos). Hito 14 (ADR-191):
+ * con congelado, los segundos que se pedirían para cada uno según su tramo (se cobra por segundo); sin congelado, la
+ * cantidad de clips de 5 s.
+ */
+export function clipsWork(run: RunState, indices?: number[]): SpendWork {
+  const secs = plannedClipSeconds(run, indices);
+  if (!secs) return { clips: indices ? indices.length : run.clips.length };
+  return { clipSeconds: secs.reduce((a, b) => a + b, 0) };
+}
+
+/** Segundos que se pedirían para un tramo de `slotSec` con el congelado del video (dividir en dos, hito 14). */
+export const slotClipSeconds = (run: RunState, slotSec: number, freezeSec = run.freezeSec ?? 0) =>
+  secondsFor(animFramesFor({ startFrame: 0, slotEndFrame: Math.round(slotSec * 24), freezeFrames: freezeSec * 24 }));

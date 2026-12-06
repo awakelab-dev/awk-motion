@@ -41,7 +41,7 @@ export class MiniMaxVideo implements VideoPort {
         { type: 'image_url', image_url: { url: await this.dataUrl(req.start.path) }, role: 'first_frame' },
         { type: 'image_url', image_url: { url: await this.dataUrl(req.end.path) }, role: 'last_frame' },
       ],
-      duration: this.seconds,
+      duration: req.seconds ?? this.seconds,
       resolution: '2K',
       ratio: 'adaptive',
     };
