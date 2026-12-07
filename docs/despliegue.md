@@ -44,7 +44,15 @@ Al arrancar, `pg` muestra un `SECURITY WARNING` sobre `sslmode`. Es solo informa
 
 ## 2. Actualizar (rutina habitual)
 
-Ejecuta los pasos en orden; cada uno depende del anterior.
+Desde el hito 15 el despliegue es **un comando**: `scripts/desplegar.sh`, que corre en el servidor dentro de la carpeta de la instalación. Hace, en orden, y se detiene con un mensaje `ALTO: …` en cuanto algo falla:
+
+1. Comprueba el `.env` (`PORT`, `DATABASE_URL`), busca el proceso PM2 cuya cwd está en esa carpeta (aquí `wilox-motion-api`) y mira la cola: con trabajos **en curso** se detiene, salvo `--forzar`.
+2. `git pull --ff-only`.
+3. `pnpm install --frozen-lockfile` y `pnpm build` (log en `~/wilox-motion-build.log`). **Si el build falla, no reinicia**: la API sigue con la versión anterior.
+4. `pnpm db:status`. Si hay migraciones pendientes: copia de la base con `pg_dump` en `~/backups/` (la clave sale del `DATABASE_URL` del `.env`; no se escribe ni se muestra) y después `pnpm db:migrate` (`prisma migrate deploy`). Si la copia o la migración fallan, no reinicia.
+5. Reinicia el proceso PM2 con `NODE_EXTRA_CA_CERTS`, comprueba que queda `online` sin reiniciarse en bucle y que la API responde en su `PORT`, y hace `pm2 save`.
+
+Opciones: `--simular` (solo las comprobaciones de lectura: cola, proceso, commits y migraciones que llegarían; no cambia nada) y `--forzar` (despliega con trabajos en curso: la API espera hasta 90 s, `SHUTDOWN_GRACE_SEC`, y la cola retoma lo pendiente sin pagar dos veces; solo se repite un render de ffmpeg a medias). `--help` muestra todo.
 
 ### Paso 1 · Subir el código a GitHub
 Dónde: Terminal del Mac. Sube la rama `awakelab` al repositorio de siempre y su exportación (sin los documentos internos) al de Awakelab (remoto `awakelab`, `awakelab-dev/awk-motion`).
@@ -52,6 +60,22 @@ Dónde: Terminal del Mac. Sube la rama `awakelab` al repositorio de siempre y su
 cd ~/projects/wilox-motion && git push origin awakelab && bash scripts/exportar-awakelab.sh && git push awakelab awakelab-export:main
 ```
 Qué debe salir: el primer `push` sin error, `Exportado: <commit>` (o `Sin cambios`) y el segundo `push` sin error.
+
+### Paso 2 · Desplegar
+Dónde: Terminal del Mac (entra por SSH y corre el script en la carpeta de la instalación).
+```bash
+ssh AWK-Dev 'cd /projects/wilox-motion && bash scripts/desplegar.sh'
+```
+Qué debe salir: los cinco bloques `== 1/5 …` a `== 5/5 …` y, al final, `DESPLIEGUE OK: wilox-motion en <commit>`. Si sale `ALTO: …`, el mensaje dice qué falló y qué quedó sin tocar. Para ver antes qué haría: lo mismo con `--simular`. La primera vez, si en el servidor aún no está el script: `ssh AWK-Dev 'cd /projects/wilox-motion && git pull --ff-only'` antes.
+
+### Paso 3 · Comprobar en el navegador
+Recarga forzada (Cmd+Shift+R) en `https://motion.awakelab.world`. Entra, abre un proyecto y reproduce un video.
+
+**Notas.** El script se ejecuta desde una copia temporal: si el `git pull` trae una versión nueva de `desplegar.sh`, esa versión rige desde el despliegue siguiente. Solo corre un despliegue a la vez por instalación. Si el reinicio falla (`no quedó estable`), el mensaje da el commit anterior; los logs, con `pm2 logs wilox-motion-api --err --lines 50` (sección 5).
+
+## 2b. Actualizar paso a paso, a mano (respaldo)
+
+Lo mismo que hace el script, por si hace falta ir paso a paso. El paso 1 es el de la sección 2.
 
 ### Paso 2 · Mirar la cola
 Dónde: navegador → `https://motion.awakelab.world` → **Cola**.
